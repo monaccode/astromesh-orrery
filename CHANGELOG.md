@@ -14,6 +14,7 @@
 - Piezas puras: reparto de paneles (`layout`), codificación de teclas a bytes de PTY (`keys`) y detección de "te necesita" por actividad (`detect`).
 - Estado de la app (`app`): pestañas, foco y tecla líder (`ctrl+space` por defecto) con comandos `n`/`x`/`t`/`s`/`q`, navegación de foco y pestañas, y `w` para saltar al panel que te necesita.
 - Dibujo (`ui`): barra de pestañas con `◆` en las que te necesitan, paneles con borde ámbar en el foco y título `etiqueta · estado`, copia de la pantalla `vt100` (colores, negrita, cursiva, subrayado, inverso, caracteres anchos) y barra de estado con tecla líder, modos y `N waiting`.
+- Loop principal (`orrery`): restaura la sesión del proyecto relanzando cada panel en su cwd (un panel que no arranca muestra el error y la app sigue), redibuja al menos cada 250 ms, redimensiona los paneles con la terminal, `n`/`t` abren paneles y pestañas en el directorio del proyecto, `s`/`q` guardan la sesión, y la terminal se restaura en toda salida, pánico incluido. Test end-to-end del binario dentro de un PTY.
 
 ### Fixed
 
