@@ -26,7 +26,7 @@ Run it in an empty scratch project directory.
 |---|-------|-----|--------|
 | 1 | `claude` pane starts, UI renders with colors, typing and Enter work, `Esc` and `Ctrl+C` reach it | `ctrl+space` `n` `1`; type text, press Enter, Esc, Ctrl+C | pass (auto, 2026-11-27): renders, typing reaches it, Ctrl+C clears input, Esc reaches it; colors: manual |
 | 2 | `codex` pane (npm `.cmd` shim) starts and the same keys work | `ctrl+space` `n` `2`; type text, press Enter, Esc, Ctrl+C | partial (auto): `.cmd` shim starts and renders; it was on its trust dialog, so typing not shown; keys: manual |
-| 3 | Resize the window: both redraw at the new size, no garbage lines | Manually resize terminal; verify both panes redraw without garbage | pass (auto): 40×180 → 30×120 → 45×200, both reflow |
+| 3 | Resize the window: both redraw at the new size, no garbage lines | Manually resize terminal; verify both panes redraw without garbage | pass (auto): 40×180 → 30×120 → 45×200 reflow; closing a neighbour widens `codex` and it redraws cleanly (`codex_redraws_after_neighbour_closes`) |
 | 4 | Leader twice sends the leader to `claude`; leader + unknown key sends nothing | `ctrl+space` `ctrl+space`; then `ctrl+space` `Z` (or any unknown key) | pass (auto, after fix 2026-11-27): one leader shows LEADER, the second goes to the pane; leader + `Z` sends nothing |
 | 5 | Ask `claude` something; while it works the pane shows `running`; when it waits it shows `◆ needs you` within ~2 s and status bar counts it; leader `w` jumps to it | Type prompt in claude, press Enter; verify "running"; wait for "◆ needs you"; `ctrl+space` `w` | pass (auto, one prompt): `running` after Enter, `◆ needs you` when done, `2 waiting` in the status bar, leader `w` from codex lands on claude |
 | 6 | `/exit` in `claude`: pane shows `exited (0)`; leader `x` closes it | Type `/exit`, press Enter; verify "exited (0)"; `ctrl+space` `x` | pass (auto): `/exit` gives `exited (0)`, leader `x` closes the pane |
@@ -45,4 +45,4 @@ Automated part: `ORRERY_ACCEPT_DIR=<scratch dir> cargo test --test acceptance --
 | `claude --version` | 2.1.292 |
 | `codex --version` | 0.166.0 |
 | orrery commit | 0602225 |
-| Tester | automated (Claude); manual part pending |
+| Tester | automated (Claude) on the maintainer's machine; colors left to a visual check |

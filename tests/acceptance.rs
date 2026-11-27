@@ -200,3 +200,34 @@ fn keys_needs_you_and_exit_with_real_clis() {
     p.write(b"q").unwrap();
     settle(&p, &rx, 5);
 }
+
+/// Line 3 detail: closing a neighbour widens `codex`; dump its screen before and after.
+#[test]
+#[ignore]
+fn codex_redraws_after_neighbour_closes() {
+    let project = PathBuf::from(std::env::var("ORRERY_ACCEPT_DIR").expect("set ORRERY_ACCEPT_DIR"));
+    std::fs::create_dir_all(&project).unwrap();
+    let mut s = Session::default_for(&project);
+    s.leader = "ctrl+g".into();
+    s.tabs[0].panes = vec![spec(PaneKind::Shell), spec(PaneKind::Codex)];
+    s.save(&project).unwrap();
+    let launch = Launch {
+        program: env!("CARGO_BIN_EXE_orrery").into(),
+        args: vec!["-C".into(), project.display().to_string()],
+        cwd: project.clone(),
+    };
+    let (tx, rx) = mpsc::channel();
+    let mut p = Pane::spawn(1, spec(PaneKind::Shell), &launch, 30, 160, tx).unwrap();
+    settle(&p, &rx, 20);
+    dump(&p, "before close");
+    // Focus starts on the first pane (the shell); close it.
+    p.write(LEADER.as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    p.write(b"x").unwrap();
+    settle(&p, &rx, 6);
+    dump(&p, "after close");
+    p.write(LEADER.as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    p.write(b"q").unwrap();
+    settle(&p, &rx, 4);
+}

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.0.1] - 2026-11-27
+
 ### Added
 
 - Diseño de Orrery (`docs/design.es.md`): multiplexor de consola en Rust con paneles de CLIs
