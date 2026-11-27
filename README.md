@@ -12,8 +12,8 @@
 
 *[Leer en español](https://github.com/monaccode/astromesh-orrery/blob/main/README.es.md)*
 
-> **Status: design.** There is no code yet. This repository holds the design
-> ([docs/design.es.md](docs/design.es.md)). Nothing here is installable yet.
+> **Status: v0 in progress: multiplexer, build from source.** The design is in
+> [docs/design.es.md](docs/design.es.md); there is no published release yet.
 
 An orrery is the mechanical model of the solar system: many bodies moving at once, all geared to
 one center. Orrery is a terminal multiplexer for coding agents, in the spirit of
@@ -47,11 +47,20 @@ astromeshd (Python, the Astromesh core)
 Writes and input sent to another pane go through Astromesh's confirmation gate: an agent cannot
 confirm its own request.
 
+## Usage
+
+```
+cargo install --git https://github.com/monaccode/astromesh-orrery --branch develop
+orrery            # or: orrery -C <project dir>
+```
+
+Keys, `session.toml` and the "needs you" rule are in [docs/usage.md](docs/usage.md).
+
 ## Roadmap
 
 | Phase | What ships |
 |---|---|
-| **v0: multiplexer** | PTY panes (claude, codex, shell), layout, sessions per project, "needs you" detection. Windows 11 first. |
+| **v0: multiplexer** | PTY panes (claude, codex, shell), layout, sessions per project, "needs you" detection. Windows 11, macOS and Linux. |
 | **v1: Astromesh inside** | astromeshd link, native agent panes, MCP workspace and pane tools, confirmation gate for MCP tools (a small core change), supervisor. |
 | **v2: headless** | `orrery run --headless` for CI and small pods (Agents as a Service), container image. In pods only API keys or local models are used. |
 
