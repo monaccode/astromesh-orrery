@@ -1,0 +1,47 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/monaccode/astromesh-orrery/main/assets/logo.png" alt="Astromesh Orrery" width="640">
+</p>
+
+# astromesh-orrery
+
+**Una sola consola para todos tus agentes de código, con Astromesh en el centro.**
+
+*[Read in English](https://github.com/monaccode/astromesh-orrery/blob/main/README.md)*
+
+> **Estado: diseño.** Todavía no hay código. Este repo tiene el diseño
+> ([docs/design.es.md](docs/design.es.md)). Todavía no hay nada instalable.
+
+Un orrery es la maqueta mecánica del sistema solar: muchos cuerpos moviéndose a la vez, todos
+engranados al mismo centro. Orrery es un multiplexor de terminal para agentes de código, al estilo
+herdr, escrito en Rust, donde el centro es el runtime de agentes de
+[Astromesh](https://github.com/monaccode/astromesh).
+
+## Dos tipos de panel
+
+- **Paneles de CLI:** `claude`, `codex`, `pi`, una shell o cualquier comando, en una terminal real.
+  Cada CLI usa su propio login, o sea la suscripción que ya pagás. Orrery solo lee la pantalla y
+  escribe teclas; nunca toca las credenciales de la CLI.
+- **Paneles de Astromesh:** un agente nativo (YAML `astromesh/v1`) que corre en `astromeshd`, con
+  los providers del core: API keys para modelos frontier o modelos locales.
+
+Un **supervisor** (agente Astromesh) abre paneles, les manda trabajo, lee lo que imprimen y los
+espera: una tarea se puede repartir como "Claude implementa, un agente nativo revisa".
+
+## Fases
+
+| Fase | Qué trae |
+|---|---|
+| **v0: multiplexor** | Paneles PTY (claude, codex, shell), layout, sesiones por proyecto, detección de "te necesita". Windows 11 primero. |
+| **v1: Astromesh adentro** | Link con astromeshd, paneles de agente nativo, tools MCP de workspace y paneles, compuerta de confirmación para tools MCP (cambio chico en el core), supervisor. |
+| **v2: headless** | `orrery run --headless` para CI y pods chicos (Agents as a Service), imagen de contenedor. En pods solo API keys o modelos locales. |
+
+## Qué no va a hacer
+
+- Usar el token de una suscripción de Claude o ChatGPT desde su código: las suscripciones solo se
+  usan corriendo la CLI oficial.
+- Reescribir el loop de agentes en Rust: routing, memoria, guardrails y traces siguen en el core.
+- Ser un editor o un IDE.
+
+## Licencia
+
+Apache-2.0. Parte del [ecosistema Astromesh](https://monaccode.github.io/astromesh/#ecosystem).
