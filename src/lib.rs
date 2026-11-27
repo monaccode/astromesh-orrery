@@ -1,3 +1,5 @@
+pub mod session;
+
 use std::path::PathBuf;
 
 /// Options for a single `orrery` run.
