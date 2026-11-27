@@ -92,7 +92,7 @@ impl Session {
 
     /// Loads `<project>/.orrery/session.toml`. A missing file yields the default silently; an
     /// unreadable, corrupt or newer-version file is copied to `session.toml.bak` and replaced by
-    /// the default, with a warning.
+    /// the default, with a warning. A file without tabs gets the default tab, keeping its settings.
     pub fn load(project: &Path) -> (Session, Option<String>) {
         let path = project.join(SESSION_FILE);
         let bytes = match fs::read(&path) {
@@ -108,7 +108,13 @@ impl Session {
         let problem = match std::str::from_utf8(&bytes) {
             Err(e) => e.to_string(),
             Ok(text) => match toml::from_str::<Session>(text) {
-                Ok(s) if s.version <= CURRENT_VERSION => return (s, None),
+                Ok(mut s) if s.version <= CURRENT_VERSION => {
+                    // No tabs would leave nothing to show or type into: start the default tab.
+                    if s.tabs.is_empty() {
+                        s.tabs = Session::default_for(project).tabs;
+                    }
+                    return (s, None);
+                }
                 Ok(s) => format!(
                     "version {} is newer than supported ({CURRENT_VERSION})",
                     s.version
@@ -277,6 +283,19 @@ mod tests {
         let (loaded, warning) = Session::load(dir.path());
         assert_eq!(loaded, Session::default_for(dir.path()));
         assert_eq!(warning, None);
+    }
+
+    #[test]
+    fn empty_tabs_load_the_default_tab_and_keep_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let orrery = dir.path().join(".orrery");
+        fs::create_dir_all(&orrery).unwrap();
+        let text = "version = 1\nleader = \"ctrl+g\"\nidle_ms = 900\ntabs = []\n";
+        fs::write(orrery.join("session.toml"), text).unwrap();
+        let (loaded, warning) = Session::load(dir.path());
+        assert_eq!(warning, None);
+        assert_eq!((loaded.leader.as_str(), loaded.idle_ms), ("ctrl+g", 900));
+        assert_eq!(loaded.tabs, Session::default_for(dir.path()).tabs);
     }
 
     #[test]
