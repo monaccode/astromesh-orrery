@@ -82,6 +82,17 @@ mod tests {
     }
 
     #[test]
+    fn output_not_after_input_is_running_even_if_quiet() {
+        let now = Instant::now();
+        let mut a = act(now, 3000);
+        // input came after the last output: the pane has not answered yet
+        a.last_input = Some(now - Duration::from_millis(1000));
+        a.had_output_since_input = true;
+        assert!(a.last_output <= a.last_input.unwrap());
+        assert_eq!(pane_state(&a, now, 1500), PaneState::Running);
+    }
+
+    #[test]
     fn no_output_ever_is_running() {
         let now = Instant::now();
         let mut a = act(now, 10_000);

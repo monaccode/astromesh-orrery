@@ -20,8 +20,12 @@ pub fn pane_rects(area: Rect, n: usize, split: Split) -> Vec<Rect> {
                 each
             } as u16;
             match split {
-                Split::Vertical => Rect::new(area.x + start, area.y, len, area.height),
-                Split::Horizontal => Rect::new(area.x, area.y + start, area.width, len),
+                Split::Vertical => {
+                    Rect::new(area.x.saturating_add(start), area.y, len, area.height)
+                }
+                Split::Horizontal => {
+                    Rect::new(area.x, area.y.saturating_add(start), area.width, len)
+                }
             }
         })
         .collect()

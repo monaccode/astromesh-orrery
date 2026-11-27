@@ -10,7 +10,7 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let mut bytes = match key.code {
         KeyCode::Char(' ') if ctrl => vec![0x00],
-        KeyCode::Char(c) if ctrl && c.is_ascii_alphabetic() => vec![(c as u8) & 0x1f],
+        KeyCode::Char(c) if ctrl && matches!(c, '@'..='_' | 'a'..='z') => vec![(c as u8) & 0x1f],
         KeyCode::Char(c) => c.to_string().into_bytes(),
         KeyCode::Enter => b"\r".to_vec(),
         KeyCode::Backspace => vec![0x7f],
@@ -30,7 +30,7 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         KeyCode::F(n) => function_key(n)?,
         _ => return None,
     };
-    if alt && matches!(key.code, KeyCode::Char(_)) {
+    if alt {
         bytes.insert(0, 0x1b);
     }
     Some(bytes)
@@ -106,6 +106,25 @@ mod tests {
         assert_eq!(encode_key(k(KeyCode::PageDown)), Some(b"\x1b[6~".to_vec()));
         assert_eq!(encode_key(k(KeyCode::F(1))), Some(b"\x1bOP".to_vec()));
         assert_eq!(encode_key(k(KeyCode::F(5))), Some(b"\x1b[15~".to_vec()));
+    }
+
+    #[test]
+    fn ctrl_punctuation_maps_to_control_bytes() {
+        let ctrl = |c| encode_key(m(KeyCode::Char(c), KeyModifiers::CONTROL));
+        assert_eq!(ctrl('['), Some(vec![0x1b]));
+        assert_eq!(ctrl('\\'), Some(vec![0x1c]));
+        assert_eq!(ctrl(']'), Some(vec![0x1d]));
+        assert_eq!(ctrl('@'), Some(vec![0x00]));
+        assert_eq!(ctrl('_'), Some(vec![0x1f]));
+        assert_eq!(ctrl(' '), Some(vec![0x00]));
+    }
+
+    #[test]
+    fn alt_prefixes_escape_on_every_key() {
+        let alt = |code| encode_key(m(code, KeyModifiers::ALT));
+        assert_eq!(alt(KeyCode::Backspace), Some(vec![0x1b, 0x7f]));
+        assert_eq!(alt(KeyCode::Enter), Some(vec![0x1b, 0x0d]));
+        assert_eq!(alt(KeyCode::Up), Some(vec![0x1b, 0x1b, b'[', b'A']));
     }
 
     #[test]
