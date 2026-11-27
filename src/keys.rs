@@ -3,8 +3,28 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
+    encode_key_on(key, cfg!(windows))
+}
+
+/// crossterm on Windows reports AltGr as CONTROL|ALT, so AltGr+Q (`@` on many layouts) would
+/// otherwise reach the pane as a control byte. A non-letter character with both modifiers is
+/// the AltGr result itself; letters keep their Ctrl+Alt meaning.
+fn altgr_char(key: &KeyEvent, is_windows: bool) -> Option<char> {
+    let both = key
+        .modifiers
+        .contains(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Char(c) if is_windows && both && !c.is_ascii_alphabetic() => Some(c),
+        _ => None,
+    }
+}
+
+fn encode_key_on(key: KeyEvent, is_windows: bool) -> Option<Vec<u8>> {
     if key.kind == KeyEventKind::Release {
         return None;
+    }
+    if let Some(c) = altgr_char(&key, is_windows) {
+        return Some(c.to_string().into_bytes());
     }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -150,6 +170,23 @@ mod tests {
             encode_key(k(KeyCode::Char('\u{f1}'))),
             Some("\u{f1}".as_bytes().to_vec())
         );
+    }
+
+    #[test]
+    fn altgr_on_windows_sends_the_character() {
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let on_windows = |c| encode_key_on(m(KeyCode::Char(c), altgr), true);
+        assert_eq!(on_windows('@'), Some(b"@".to_vec()));
+        assert_eq!(on_windows('\u{20ac}'), Some("\u{20ac}".as_bytes().to_vec()));
+        // Ctrl+Alt+letter is still a chord, not AltGr.
+        assert_eq!(on_windows('c'), Some(vec![0x1b, 0x03]));
+    }
+
+    #[test]
+    fn ctrl_alt_elsewhere_is_a_chord() {
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let at = m(KeyCode::Char('@'), altgr);
+        assert_eq!(encode_key_on(at, false), Some(vec![0x1b, 0x00]));
     }
 
     #[test]
