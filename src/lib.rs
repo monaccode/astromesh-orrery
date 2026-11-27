@@ -1,3 +1,6 @@
+pub mod detect;
+pub mod keys;
+pub mod layout;
 pub mod pane;
 pub mod session;
 
