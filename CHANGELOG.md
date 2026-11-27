@@ -20,6 +20,9 @@
 
 ### Fixed
 
+- El líder `ctrl+space` se reconoce también como Ctrl+Shift+2, Ctrl+@ o `Null`: así reporta el byte NUL
+  ConPTY cuando Orrery corre dentro de otra terminal, y antes el líder no respondía.
+
 - `w` desde una pestaña vacía ya alcanza el panel "te necesita" que está primero en el orden.
 - Teclas: Ctrl+`@`..`_` (p. ej. Ctrl+`[`, Ctrl+`\`) y Alt+cualquier tecla (Backspace, Enter, flechas) se codifican completas; test que fija que un panel sin respuesta tras tu entrada sigue "Running".
 - Windows: AltGr (que crossterm reporta como Ctrl+Alt) escribe su carácter (`@`, `€`, `\`…) en vez de mandar un byte de control.

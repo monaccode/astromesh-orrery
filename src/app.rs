@@ -41,6 +41,18 @@ pub struct App {
     pub leader: KeyEvent,
 }
 
+/// The keys a terminal may report for the NUL byte that Ctrl+Space sends. Under ConPTY (Orrery
+/// inside another terminal) NUL arrives as Ctrl+Shift+2; others report Ctrl+@ or `Null`.
+fn is_nul_key(key: &KeyEvent) -> bool {
+    let ctrl =
+        key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Null => true,
+        KeyCode::Char(' ' | '@' | '2') => ctrl,
+        _ => false,
+    }
+}
+
 /// Parses a leader such as `ctrl+space`, `ctrl+a` or `ctrl+\`. Needs at least Ctrl or Alt, so the
 /// leader can never swallow plain typing.
 pub fn parse_leader(s: &str) -> Result<KeyEvent> {
@@ -122,6 +134,9 @@ impl App {
     }
 
     fn is_leader(&self, key: &KeyEvent) -> bool {
+        if is_nul_key(&self.leader) && is_nul_key(key) {
+            return true;
+        }
         key.code == self.leader.code && key.modifiers == self.leader.modifiers
     }
 
@@ -322,6 +337,29 @@ mod tests {
         let mut rel = leader();
         rel.kind = KeyEventKind::Release;
         assert!(app.handle_key(rel, &running).is_empty());
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn ctrl_space_leader_accepts_every_nul_report() {
+        let reports = [
+            KeyEvent::new(
+                KeyCode::Char('2'),
+                KeyModifiers::SHIFT | KeyModifiers::CONTROL,
+            ),
+            KeyEvent::new(KeyCode::Char('@'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Null, KeyModifiers::NONE),
+        ];
+        for k in reports {
+            let mut app = app_with(1);
+            app.handle_key(k, &running);
+            assert_eq!(app.mode, Mode::Leader, "{k:?}");
+        }
+        // Another leader does not pick these up.
+        let mut app = App::new(parse_leader("ctrl+g").unwrap());
+        app.add_tab("main".into(), Split::Vertical);
+        app.add_pane(0, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Null, KeyModifiers::NONE), &running);
         assert_eq!(app.mode, Mode::Normal);
     }
 
