@@ -6,7 +6,7 @@ is where the v0 acceptance is run.
 
 ## Install
 
-There is no published release yet. Build from source (Rust stable and Git required):
+There is no published release yet. Build from source (Rust 1.88 or newer and Git required):
 
 ```
 cargo install --git https://github.com/monaccode/astromesh-orrery --branch develop

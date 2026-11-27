@@ -1,24 +1,26 @@
-# Aceptación de Orrery v0
+# Orrery v0 acceptance
 
-## Introducción
+## Introduction
 
-Orrery v0 es un multiplexor de consola para agentes de codificación. Esta prueba se ejecuta en **Windows 11 con Windows Terminal**. Cada usuario ejecuta `claude` y `codex` con sus propias credenciales; Orrery nunca toca credenciales.
+Orrery v0 is a console multiplexer for coding agents. This test runs on **Windows 11 with Windows Terminal**. Each user runs `claude` and `codex` with their own credentials; Orrery never touches credentials.
 
-**Compilación:**
+> **Note:** the focused pane may show `◆ needs you` while you pause typing. This is expected in v0: "needs you" is inferred from the pane going quiet after it answered your input, and the echo of your last keystroke followed by a pause looks the same.
+
+**Build:**
 
 ```bash
 cargo build --release
 ```
 
-**Ejecución:**
+**Run:**
 
 ```bash
 target/release/orrery
 ```
 
-Ejecutar en un directorio de proyecto vacío (scratch project dir).
+Run it in an empty scratch project directory.
 
-## Checklist de Aceptación
+## Acceptance checklist
 
 | # | Check | How | Result |
 |---|-------|-----|--------|
