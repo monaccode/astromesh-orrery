@@ -1,3 +1,4 @@
+pub mod app;
 pub mod detect;
 pub mod keys;
 pub mod layout;
