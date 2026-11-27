@@ -2,6 +2,10 @@
 name = "orrery"
 version = "0.0.1"
 edition = "2024"
+description = "Console multiplexer for coding agents"
+license = "Apache-2.0"
+repository = "https://github.com/monaccode/astromesh-orrery"
+readme = "README.md"
 
 [dependencies]
 anyhow = "1.0.105"

@@ -8,8 +8,8 @@
 
 *[Read in English](https://github.com/monaccode/astromesh-orrery/blob/main/README.md)*
 
-> **Estado: diseño.** Todavía no hay código. Este repo tiene el diseño
-> ([docs/design.es.md](docs/design.es.md)). Todavía no hay nada instalable.
+> **Estado: v0 en progreso: multiplexor, se compila desde el código.** El diseño está en
+> [docs/design.es.md](docs/design.es.md); todavía no hay release publicada.
 
 Un orrery es la maqueta mecánica del sistema solar: muchos cuerpos moviéndose a la vez, todos
 engranados al mismo centro. Orrery es un multiplexor de terminal para agentes de código, al estilo
@@ -27,11 +27,21 @@ herdr, escrito en Rust, donde el centro es el runtime de agentes de
 Un **supervisor** (agente Astromesh) abre paneles, les manda trabajo, lee lo que imprimen y los
 espera: una tarea se puede repartir como "Claude implementa, un agente nativo revisa".
 
+## Uso
+
+```
+cargo install --git https://github.com/monaccode/astromesh-orrery --branch develop
+orrery            # o: orrery -C <directorio del proyecto>
+```
+
+Las teclas, `session.toml` y la regla de "te necesita" están en [docs/usage.md](docs/usage.md)
+(en inglés).
+
 ## Fases
 
 | Fase | Qué trae |
 |---|---|
-| **v0: multiplexor** | Paneles PTY (claude, codex, shell), layout, sesiones por proyecto, detección de "te necesita". Windows 11 primero. |
+| **v0: multiplexor** | Paneles PTY (claude, codex, shell), layout, sesiones por proyecto, detección de "te necesita". Windows 11, macOS y Linux. |
 | **v1: Astromesh adentro** | Link con astromeshd, paneles de agente nativo, tools MCP de workspace y paneles, compuerta de confirmación para tools MCP (cambio chico en el core), supervisor. |
 | **v2: headless** | `orrery run --headless` para CI y pods chicos (Agents as a Service), imagen de contenedor. En pods solo API keys o modelos locales. |
 
