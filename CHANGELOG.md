@@ -23,3 +23,4 @@
 - `w` desde una pestaña vacía ya alcanza el panel "te necesita" que está primero en el orden.
 - Teclas: Ctrl+`@`..`_` (p. ej. Ctrl+`[`, Ctrl+`\`) y Alt+cualquier tecla (Backspace, Enter, flechas) se codifican completas; test que fija que un panel sin respuesta tras tu entrada sigue "Running".
 - Windows: AltGr (que crossterm reporta como Ctrl+Alt) escribe su carácter (`@`, `€`, `\`…) en vez de mandar un byte de control.
+- Paneles: la posición del cursor (`CSI 6 n`) se responde con la posición del momento del pedido, también cuando el pedido llega partido entre dos lecturas; y se responde el DA primario (`CSI c`), lo que quita la espera de 2 s de la consulta de teclado de crossterm en unix.

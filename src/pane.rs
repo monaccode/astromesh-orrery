@@ -14,6 +14,9 @@ use crate::session::{Launch, PaneSpec};
 
 pub type PaneId = u64;
 
+/// A pane's emulated terminal: the screen plus the replies it owes the child.
+pub type Term = vt100::Parser<Replies>;
+
 const SCROLLBACK: usize = 2000;
 /// How long the exit waiter lets the reader drain the last output before reporting `Exited`.
 /// ConPTY may never deliver EOF while the master is alive, so this wait is bounded.
@@ -30,7 +33,7 @@ pub enum PaneEvent {
 pub struct Pane {
     pub id: PaneId,
     pub spec: PaneSpec,
-    parser: Arc<Mutex<vt100::Parser>>,
+    parser: Arc<Mutex<Term>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Box<dyn MasterPty + Send>,
     killer: Box<dyn ChildKiller + Send + Sync>,
@@ -78,7 +81,7 @@ impl Pane {
             .map_err(|e| anyhow!("taking the PTY writer: {e}"))?;
         let killer = child.clone_killer();
 
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(nz_rows, nz_cols, SCROLLBACK)));
+        let parser = Arc::new(Mutex::new(new_term(nz_rows, nz_cols)));
         let writer = Arc::new(Mutex::new(writer));
         let last_output = Arc::new(Mutex::new(Instant::now()));
         let exit = Arc::new(Mutex::new(None));
@@ -141,7 +144,7 @@ impl Pane {
         Ok(())
     }
 
-    pub fn screen(&self) -> MutexGuard<'_, vt100::Parser> {
+    pub fn screen(&self) -> MutexGuard<'_, Term> {
         lock(&self.parser)
     }
 
@@ -195,7 +198,7 @@ fn size(rows: u16, cols: u16) -> PtySize {
 fn read_loop(
     id: PaneId,
     mut reader: Box<dyn Read + Send>,
-    parser: &Mutex<vt100::Parser>,
+    parser: &Mutex<Term>,
     writer: &Mutex<Box<dyn Write + Send>>,
     last_output: &Mutex<Instant>,
     events: &Sender<PaneEvent>,
@@ -206,27 +209,108 @@ fn read_loop(
             Ok(0) | Err(_) => return,
             Ok(n) => n,
         };
-        let chunk = &buf[..n];
-        let reply = {
+        let replies = {
             let mut p = lock(parser);
-            p.process(chunk);
-            cursor_report(chunk, p.screen())
+            p.process(&buf[..n]);
+            take_replies(&mut p)
         };
-        if let Some(reply) = reply {
+        if !replies.is_empty() {
             let mut w = lock(writer);
-            let _ = w.write_all(reply.as_bytes()).and_then(|()| w.flush());
+            let _ = w.write_all(&replies).and_then(|()| w.flush());
         }
         *lock(last_output) = Instant::now();
         let _ = events.send(PaneEvent::Output(id));
     }
 }
 
-/// Answers a cursor position request (`ESC [ 6 n`), which ConPTY issues at startup and waits
-/// on, with the emulated cursor position (1-based).
-fn cursor_report(chunk: &[u8], screen: &vt100::Screen) -> Option<String> {
-    const DSR_CPR: &[u8] = b"\x1b[6n";
-    chunk.windows(DSR_CPR.len()).any(|w| w == DSR_CPR).then(|| {
-        let (row, col) = screen.cursor_position();
-        format!("\x1b[{};{}R", row + 1, col + 1)
-    })
+/// Answers the terminal queries a child waits on, at the point in the output where each one
+/// arrives: cursor position (`CSI 6 n`, which ConPTY issues at startup) and primary device
+/// attributes (`CSI c`, which crossterm sends after its keyboard-enhancement query).
+#[derive(Default)]
+pub struct Replies {
+    queue: Vec<u8>,
+}
+
+/// The reply to primary DA: a VT220-class terminal with ANSI color.
+const DA_REPLY: &[u8] = b"\x1b[?62;22c";
+
+impl vt100::Callbacks for Replies {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        i1: Option<u8>,
+        _i2: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        if i1.is_some() {
+            return;
+        }
+        match (c, params) {
+            ('n', [[6]]) => {
+                let (row, col) = screen.cursor_position();
+                let cpr = format!("\x1b[{};{}R", row + 1, col + 1);
+                self.queue.extend_from_slice(cpr.as_bytes());
+            }
+            ('c', [] | [[0]]) => self.queue.extend_from_slice(DA_REPLY),
+            _ => {}
+        }
+    }
+}
+
+fn new_term(rows: NonZeroU16, cols: NonZeroU16) -> Term {
+    vt100::Parser::new_with_callbacks(rows, cols, SCROLLBACK, Replies::default())
+}
+
+/// The replies queued since the last call, in request order.
+fn take_replies(term: &mut Term) -> Vec<u8> {
+    std::mem::take(&mut term.callbacks_mut().queue)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn term() -> Term {
+        new_term(NonZeroU16::new(10).unwrap(), NonZeroU16::new(40).unwrap())
+    }
+
+    #[test]
+    fn split_cursor_request_is_answered_once() {
+        let mut t = term();
+        t.process(b"ab\x1b[");
+        assert_eq!(take_replies(&mut t), b"");
+        t.process(b"6n");
+        assert_eq!(take_replies(&mut t), b"\x1b[1;3R");
+        t.process(b"more");
+        assert_eq!(take_replies(&mut t), b"");
+    }
+
+    #[test]
+    fn cursor_is_reported_where_the_request_arrived() {
+        let mut t = term();
+        t.process(b"\r\nabc\x1b[6nxyz\r\n\r\nlater");
+        assert_eq!(take_replies(&mut t), b"\x1b[2;4R");
+    }
+
+    #[test]
+    fn two_requests_get_two_replies_in_order() {
+        let mut t = term();
+        t.process(b"\x1b[6na\x1b[6n");
+        assert_eq!(take_replies(&mut t), b"\x1b[1;1R\x1b[1;2R");
+    }
+
+    #[test]
+    fn primary_device_attributes_are_answered() {
+        let mut t = term();
+        t.process(b"\x1b[c\x1b[0c");
+        assert_eq!(take_replies(&mut t), [DA_REPLY, DA_REPLY].concat());
+    }
+
+    #[test]
+    fn other_queries_are_not_answered() {
+        let mut t = term();
+        t.process(b"\x1b[5n\x1b[>c\x1b[?6n\x1b[1c");
+        assert_eq!(take_replies(&mut t), b"");
+    }
 }

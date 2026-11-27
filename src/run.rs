@@ -26,7 +26,7 @@ use crate::RunOptions;
 use crate::app::{Action, App, parse_leader};
 use crate::detect::{Activity, PaneState, pane_state};
 use crate::layout::{inner, pane_rects};
-use crate::pane::{Pane, PaneEvent, PaneId};
+use crate::pane::{Pane, PaneEvent, PaneId, Term};
 use crate::session::{PaneKind, PaneSpec, Session, Split, Tab, launch_for};
 use crate::ui::{PaneView, draw};
 
@@ -190,7 +190,7 @@ impl Drop for TerminalGuard {
 
 /// A pane's screen for one draw: locked while a process may still write to it.
 enum Screen<'a> {
-    Locked(MutexGuard<'a, vt100::Parser>),
+    Locked(MutexGuard<'a, Term>),
     Owned(&'a vt100::Parser),
 }
 
