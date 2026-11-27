@@ -56,6 +56,39 @@ fn session_from(app: &App, specs: &HashMap<PaneId, PaneSpec>, base: &Session) ->
     }
 }
 
+/// Bytes typed for one pane within one input batch, and how many keys produced them.
+#[derive(Debug, PartialEq)]
+struct Typed {
+    id: PaneId,
+    bytes: Vec<u8>,
+    keys: usize,
+}
+
+/// Joins the sends of one input batch into one write per pane, in the order panes first appear.
+fn coalesce(sends: Vec<(PaneId, Vec<u8>)>) -> Vec<Typed> {
+    let mut out: Vec<Typed> = Vec::new();
+    for (id, bytes) in sends {
+        match out.iter_mut().find(|t| t.id == id) {
+            Some(t) => {
+                t.bytes.extend_from_slice(&bytes);
+                t.keys += 1;
+            }
+            None => out.push(Typed { id, bytes, keys: 1 }),
+        }
+    }
+    out
+}
+
+/// A terminal hands a paste to Orrery as a burst of key events. When the pane asked for
+/// bracketed paste, a burst of several keys holding a newline is framed as a paste, so the CLI
+/// takes it as text instead of submitting at the first Enter.
+fn frame_input(bytes: Vec<u8>, keys: usize, bracketed_paste: bool) -> Vec<u8> {
+    if !(bracketed_paste && keys > 1 && bytes.contains(&b'\r')) {
+        return bytes;
+    }
+    [b"\x1b[200~".as_slice(), &bytes, b"\x1b[201~"].concat()
+}
+
 /// A pane slot: a process (running or exited), or a spawn failure shown as text.
 enum Slot {
     Live(Pane),
@@ -311,19 +344,31 @@ impl Runtime {
             .map(|e| format!("could not save the session: {e:#}"));
     }
 
+    /// Writes what was typed into a pane, framed as a paste when it is one.
+    fn send(&mut self, typed: Typed) {
+        if let Some(e) = self.entries.get_mut(&typed.id)
+            && let Slot::Live(p) = &mut e.slot
+        {
+            let bracketed = p.screen().screen().bracketed_paste();
+            let bytes = frame_input(typed.bytes, typed.keys, bracketed);
+            // Writing to an exited pane fails, and there is nothing to do about it.
+            let _ = p.write(&bytes);
+            e.last_input = Some(Instant::now());
+            e.had_output_since_input = false;
+        }
+    }
+
+    /// Writes the batch's pending sends, one write per pane.
+    fn flush(&mut self, pending: &mut Vec<(PaneId, Vec<u8>)>) {
+        for typed in coalesce(std::mem::take(pending)) {
+            self.send(typed);
+        }
+    }
+
     /// Performs `action`; returns `false` to quit.
     fn apply(&mut self, action: Action) -> bool {
         match action {
-            Action::Send(id, bytes) => {
-                if let Some(e) = self.entries.get_mut(&id)
-                    && let Slot::Live(p) = &mut e.slot
-                {
-                    // Writing to an exited pane fails, and there is nothing to do about it.
-                    let _ = p.write(&bytes);
-                    e.last_input = Some(Instant::now());
-                    e.had_output_since_input = false;
-                }
-            }
+            Action::Send(id, bytes) => self.send(Typed { id, bytes, keys: 1 }),
             Action::Spawn { tab, kind } => self.spawn(tab, new_spec(kind)),
             Action::Close(id) => {
                 let tab = self.app.tabs.iter().position(|t| t.panes.contains(&id));
@@ -441,8 +486,10 @@ fn event_loop(
             rt.pane_event(ev);
             dirty = true;
         }
-        // Wait briefly for input, then take everything already queued without waiting.
+        // Wait briefly for input, then take everything already queued without waiting. What is
+        // typed in the batch is written per pane at the end of it, or before any other action.
         let mut timeout = POLL;
+        let mut pending: Vec<(PaneId, Vec<u8>)> = Vec::new();
         while event::poll(timeout).context("polling terminal input")? {
             timeout = Duration::ZERO;
             match event::read().context("reading terminal input")? {
@@ -450,12 +497,18 @@ fn event_loop(
                     let states = rt.states();
                     let lookup = |id| states.get(&id).copied().unwrap_or(PaneState::Running);
                     for action in rt.app.handle_key(key, &lookup) {
+                        if let Action::Send(id, bytes) = action {
+                            pending.push((id, bytes));
+                            continue;
+                        }
+                        rt.flush(&mut pending);
                         if !rt.apply(action) {
                             return Ok(());
                         }
                     }
                 }
                 Event::Resize(cols, rows) => {
+                    rt.flush(&mut pending);
                     rt.size = Rect::new(0, 0, cols, rows);
                     terminal.autoresize().context("resizing the terminal")?;
                     rt.relayout_all();
@@ -464,6 +517,7 @@ fn event_loop(
             }
             dirty = true;
         }
+        rt.flush(&mut pending);
         if dirty || last_draw.elapsed() >= TICK {
             rt.draw(terminal)?;
             last_draw = Instant::now();
@@ -486,6 +540,47 @@ mod tests {
             cwd: None,
             label: None,
         }
+    }
+
+    #[test]
+    fn sends_coalesce_per_pane_in_order() {
+        let sends = vec![(1, b"a".to_vec()), (2, b"x".to_vec()), (1, b"\r".to_vec())];
+        assert_eq!(
+            coalesce(sends),
+            vec![
+                Typed {
+                    id: 1,
+                    bytes: b"a\r".to_vec(),
+                    keys: 2
+                },
+                Typed {
+                    id: 2,
+                    bytes: b"x".to_vec(),
+                    keys: 1
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn multi_key_burst_with_enter_is_a_paste_when_bracketed() {
+        assert_eq!(
+            frame_input(b"one\rtwo".to_vec(), 7, true),
+            b"\x1b[200~one\rtwo\x1b[201~".to_vec()
+        );
+    }
+
+    #[test]
+    fn single_enter_is_not_a_paste() {
+        assert_eq!(frame_input(b"\r".to_vec(), 1, true), b"\r".to_vec());
+        // Alt+Enter is one key even though it is two bytes.
+        assert_eq!(frame_input(b"\x1b\r".to_vec(), 1, true), b"\x1b\r".to_vec());
+    }
+
+    #[test]
+    fn no_paste_framing_without_bracketed_paste_or_newline() {
+        assert_eq!(frame_input(b"a\rb".to_vec(), 3, false), b"a\rb".to_vec());
+        assert_eq!(frame_input(b"abc".to_vec(), 3, true), b"abc".to_vec());
     }
 
     #[test]
