@@ -13,6 +13,7 @@
 - Paneles PTY (`portable-pty`, ConPTY en Windows) con pantalla emulada `vt100` (2000 líneas de scrollback), escritura, redimensionado, kill y eventos `Output`/`Exited`; responde a las consultas de posición del cursor de ConPTY.
 - Piezas puras: reparto de paneles (`layout`), codificación de teclas a bytes de PTY (`keys`) y detección de "te necesita" por actividad (`detect`).
 - Estado de la app (`app`): pestañas, foco y tecla líder (`ctrl+space` por defecto) con comandos `n`/`x`/`t`/`s`/`q`, navegación de foco y pestañas, y `w` para saltar al panel que te necesita.
+- Dibujo (`ui`): barra de pestañas con `◆` en las que te necesitan, paneles con borde ámbar en el foco y título `etiqueta · estado`, copia de la pantalla `vt100` (colores, negrita, cursiva, subrayado, inverso, caracteres anchos) y barra de estado con tecla líder, modos y `N waiting`.
 
 ### Fixed
 
