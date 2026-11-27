@@ -188,6 +188,7 @@ pub fn render_screen(screen: &vt100::Screen, area: Rect, buf: &mut Buffer) {
             }
             for (on, m) in [
                 (cell.bold(), Modifier::BOLD),
+                (cell.dim(), Modifier::DIM),
                 (cell.italic(), Modifier::ITALIC),
                 (cell.underline(), Modifier::UNDERLINED),
                 (cell.inverse(), Modifier::REVERSED),
@@ -315,6 +316,14 @@ mod tests {
         let buf = render(&app(&[1]), &[view(&p, 1, PaneState::Running)]);
         assert_eq!(buf[(1, 2)].symbol(), "R");
         assert_eq!(buf[(1, 2)].fg, Color::Indexed(1));
+    }
+
+    #[test]
+    fn dim_is_copied() {
+        let p = parser("\x1b[2mD");
+        let buf = render(&app(&[1]), &[view(&p, 1, PaneState::Running)]);
+        assert_eq!(buf[(1, 2)].symbol(), "D");
+        assert!(buf[(1, 2)].modifier.contains(Modifier::DIM));
     }
 
     #[test]

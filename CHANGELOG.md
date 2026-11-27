@@ -25,3 +25,4 @@
 - Windows: AltGr (que crossterm reporta como Ctrl+Alt) escribe su carácter (`@`, `€`, `\`…) en vez de mandar un byte de control.
 - Paneles: la posición del cursor (`CSI 6 n`) se responde con la posición del momento del pedido, también cuando el pedido llega partido entre dos lecturas; y se responde el DA primario (`CSI c`), lo que quita la espera de 2 s de la consulta de teclado de crossterm en unix.
 - Pegar: lo tecleado para un panel en una misma tanda de entrada sale en una sola escritura, y si son varias teclas con Enter y el panel pidió bracketed paste se envía como pegado (`ESC [200~ … ESC [201~`), así un CLI no envía el mensaje en el primer salto de línea.
+- Dibujo: el atributo tenue (`SGR 2`) de la pantalla del panel se copia (`Modifier::DIM`).
