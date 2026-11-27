@@ -237,13 +237,14 @@ impl App {
         if n == 0 {
             return;
         }
-        let cur = self.tabs.get(self.active).map_or(0, |t| {
+        let cur = self.tabs.get(self.active).and_then(|t| {
             flat.iter()
                 .position(|(ti, pi, _)| *ti == self.active && *pi == t.focus)
-                .unwrap_or(0)
         });
-        for off in 1..n {
-            let (ti, pi, id) = flat[(cur + off) % n];
+        // With a focused pane, search the others after it; with none, scan every pane from 0.
+        let (start, count) = cur.map_or((0, n), |c| (c + 1, n - 1));
+        for off in 0..count {
+            let (ti, pi, id) = flat[(start + off) % n];
             if states(id) == PaneState::NeedsYou {
                 self.active = ti;
                 self.tabs[ti].focus = pi;
@@ -414,6 +415,25 @@ mod tests {
         let mut app = app_with(2);
         lead(&mut app, 'w');
         assert_eq!((app.active, app.focused()), (0, Some(2)));
+    }
+
+    #[test]
+    fn w_from_empty_tab_reaches_first_waiting_pane() {
+        let mut app = App::new(leader());
+        let t0 = app.add_tab("one".into(), Split::Vertical);
+        app.add_pane(t0, 1);
+        app.add_tab("empty".into(), Split::Vertical);
+        app.active = 1;
+        let states = |id| {
+            if id == 1 {
+                PaneState::NeedsYou
+            } else {
+                PaneState::Running
+            }
+        };
+        app.handle_key(leader(), &states);
+        app.handle_key(key('w'), &states);
+        assert_eq!((app.active, app.focused()), (0, Some(1)));
     }
 
     #[test]

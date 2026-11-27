@@ -16,4 +16,5 @@
 
 ### Fixed
 
+- `w` desde una pestaña vacía ya alcanza el panel "te necesita" que está primero en el orden.
 - Teclas: Ctrl+`@`..`_` (p. ej. Ctrl+`[`, Ctrl+`\`) y Alt+cualquier tecla (Backspace, Enter, flechas) se codifican completas; test que fija que un panel sin respuesta tras tu entrada sigue "Running".
