@@ -10,3 +10,4 @@
 - Logo, wordmark e ícono (`assets/`).
 - Esqueleto del crate `orrery` (binario con `--version` y `-C <dir>`) y CI en Windows y Linux.
 - Sesiones por proyecto (`.orrery/session.toml`), presets de paneles (claude, codex, shell, command) y resolución de comandos con shims `.cmd`/`.ps1` en Windows.
+- Paneles PTY (`portable-pty`, ConPTY en Windows) con pantalla emulada `vt100` (2000 líneas de scrollback), escritura, redimensionado, kill y eventos `Output`/`Exited`; responde a las consultas de posición del cursor de ConPTY.

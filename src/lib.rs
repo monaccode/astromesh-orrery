@@ -1,3 +1,4 @@
+pub mod pane;
 pub mod session;
 
 use std::path::PathBuf;
