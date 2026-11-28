@@ -1,0 +1,676 @@
+//! Link with the Astromesh runtime: use a running one or start it with `uvx`, and register
+//! Orrery's bundled agents (coder, reviewer, supervisor) against Orrery's MCP server.
+//!
+//! The manifests carry no secret: the MCP server's address and token travel per run, in the
+//! `connections` bundle of each message ([`Runtime::connections`]), and are never persisted.
+
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::mcp::workspace::ProcessTree;
+use crate::mcp::{McpServer, tool_catalog};
+use crate::session::resolve_command_in;
+
+/// Orrery's bundled agents, in picker order.
+pub const AGENTS: [&str; 3] = ["orrery-coder", "orrery-reviewer", "orrery-supervisor"];
+
+/// Where a runtime Orrery starts writes its output, under `<project>/.orrery/`.
+const LOG_FILE: &str = "astromesh.log";
+/// How long a started runtime has to answer `GET /v1/agents` (the first `uvx` run installs).
+const READY_TIMEOUT: Duration = Duration::from_secs(60);
+/// Lines of the runtime log quoted in an error.
+const LOG_TAIL_LINES: usize = 20;
+
+/// The `[astromesh]` section of `.orrery/session.toml`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct AstromeshConfig {
+    /// A running runtime to use instead of starting one (`ASTROMESH_URL` works too).
+    pub url: Option<String>,
+    /// What `uvx --from` installs: a package spec or a local path, e.g. `D:\astromesh[mcp]`.
+    pub core: String,
+    /// Provider and model of every bundled agent (`spec.model.primary`).
+    pub model_provider: String,
+    pub model_name: String,
+}
+
+impl Default for AstromeshConfig {
+    fn default() -> Self {
+        AstromeshConfig {
+            url: None,
+            core: "astromesh[mcp]==0.76.0".into(),
+            model_provider: "ollama".into(),
+            model_name: "llama3.1:8b".into(),
+        }
+    }
+}
+
+/// A runtime Orrery talks to. When Orrery started it, dropping this kills it.
+pub struct Runtime {
+    pub base_url: String,
+    http: ureq::Agent,
+    child: Option<Started>,
+}
+
+/// The runtime process Orrery started (`uvx` and the Python it runs).
+struct Started {
+    child: Child,
+    tree: ProcessTree,
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        if let Some(mut started) = self.child.take() {
+            started.tree.kill(&mut started.child);
+            let _ = started.child.wait();
+        }
+    }
+}
+
+impl Runtime {
+    /// Uses `cfg.url` (or `ASTROMESH_URL`) when set; otherwise starts the runtime with `uvx`.
+    pub fn connect(cfg: &AstromeshConfig, project: &Path) -> Result<Runtime> {
+        let env_url = std::env::var("ASTROMESH_URL").ok();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        connect_in(cfg, project, env_url, &path)
+    }
+
+    /// Registers and deploys the bundled agents; returns their names. Each manifest is POSTed,
+    /// replaced with PUT when the runtime answers 409, then deployed, which is where the
+    /// runtime validates it. The supervisor needs the pane tools: without them it is skipped.
+    pub fn register_agents(&self, mcp: &McpServer, cfg: &AstromeshConfig) -> Result<Vec<String>> {
+        let mut registered = vec![];
+        for name in AGENTS {
+            if name == "orrery-supervisor" && !mcp.serves_panes() {
+                continue;
+            }
+            let body = manifest(name, cfg)?;
+            let (mut status, mut text) = self.send("POST", "/v1/agents", Some(&body))?;
+            if status == 409 {
+                (status, text) = self.send("PUT", &format!("/v1/agents/{name}"), Some(&body))?;
+            }
+            if !(200..300).contains(&status) {
+                bail!("the runtime did not register agent {name}: {status} {text}");
+            }
+            let (status, text) = self.send("POST", &format!("/v1/agents/{name}/deploy"), None)?;
+            if !(200..300).contains(&status) {
+                bail!("the runtime rejected agent {name}: {status} {text}");
+            }
+            registered.push(name.to_string());
+        }
+        Ok(registered)
+    }
+
+    /// The `connections` bundle for one run: how the runtime reaches Orrery's MCP server
+    /// (connection `orrery`, read by the core's `CredentialResolver`). Never persisted.
+    pub fn connections(&self, mcp: &McpServer) -> Value {
+        json!({
+            "orrery": {
+                "base_url": format!("http://127.0.0.1:{}", mcp.port),
+                "credential": mcp.token,
+            }
+        })
+    }
+
+    fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, String)> {
+        let url = format!("{}{path}", self.base_url);
+        let sent = match (method, body) {
+            ("PUT", Some(b)) => self.http.put(&url).send_json(b),
+            (_, Some(b)) => self.http.post(&url).send_json(b),
+            (_, None) => self.http.post(&url).send_empty(),
+        };
+        let mut response = sent.with_context(|| format!("{method} {url}"))?;
+        let status = response.status().as_u16();
+        let text = response.body_mut().read_to_string().unwrap_or_default();
+        Ok((status, text))
+    }
+}
+
+fn http_agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .proxy(None)
+        .timeout_global(Some(timeout))
+        .build()
+        .into()
+}
+
+/// Whether `GET <base>/v1/agents` answers 200.
+fn answers(probe: &ureq::Agent, base_url: &str) -> bool {
+    probe
+        .get(&format!("{base_url}/v1/agents"))
+        .call()
+        .is_ok_and(|r| r.status().as_u16() == 200)
+}
+
+fn connect_in(
+    cfg: &AstromeshConfig,
+    project: &Path,
+    env_url: Option<String>,
+    path: &OsStr,
+) -> Result<Runtime> {
+    let given = cfg.url.clone().or(env_url).filter(|u| !u.trim().is_empty());
+    if let Some(url) = given {
+        let base_url = url.trim().trim_end_matches('/').to_string();
+        if !answers(&http_agent(Duration::from_secs(5)), &base_url) {
+            bail!("no Astromesh runtime answers at {base_url} (GET /v1/agents)");
+        }
+        return Ok(Runtime {
+            base_url,
+            http: http_agent(Duration::from_secs(30)),
+            child: None,
+        });
+    }
+    start(cfg, project, path)
+}
+
+/// Starts `uvx --from <core> uvicorn astromesh.api.main:app` on a free port and waits for it.
+fn start(cfg: &AstromeshConfig, project: &Path, path: &OsStr) -> Result<Runtime> {
+    let uvx = resolve_command_in("uvx", path, project).map_err(|_| {
+        anyhow!(
+            "uvx not found on PATH: Orrery starts the Astromesh runtime with uv \
+             (https://docs.astral.sh/uv/). Install uv, or set [astromesh] url in \
+             .orrery/session.toml to a running runtime"
+        )
+    })?;
+    let dir = project.join(".orrery");
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let port = free_port()?;
+    let log_path = dir.join(LOG_FILE);
+    let log =
+        File::create(&log_path).with_context(|| format!("creating {}", log_path.display()))?;
+
+    let mut cmd = Command::new(&uvx);
+    cmd.args(["--from", &cfg.core, "uvicorn", "astromesh.api.main:app"])
+        .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+        // Not the project: a `config/` there would become the runtime's config tree.
+        .current_dir(&dir)
+        .env("ASTROMESH_MCP_ALLOW_LOOPBACK", "1")
+        .env("ASTROMESH_LOG_LEVEL", "WARNING")
+        // The agents are registered on every start; persisting them would write into the
+        // installed package's config (uv's cache).
+        .env("ASTROMESH_PERSIST_AGENTS", "0")
+        // Plain text in the log, so its tail reads well in an error.
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().context("opening the runtime log")?)
+        .stderr(log);
+    detach(&mut cmd);
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("starting {}", uvx.display()))?;
+    let tree = ProcessTree::adopt(&child);
+    let mut runtime = Runtime {
+        base_url: format!("http://127.0.0.1:{port}"),
+        http: http_agent(Duration::from_secs(30)),
+        child: Some(Started { child, tree }),
+    };
+
+    let probe = http_agent(Duration::from_secs(2));
+    let deadline = Instant::now() + READY_TIMEOUT;
+    let problem = loop {
+        if answers(&probe, &runtime.base_url) {
+            return Ok(runtime);
+        }
+        if let Some(started) = runtime.child.as_mut()
+            && let Ok(Some(status)) = started.child.try_wait()
+        {
+            break format!("exited ({status}) before it was ready");
+        }
+        if Instant::now() >= deadline {
+            break format!(
+                "did not answer GET /v1/agents within {} s",
+                READY_TIMEOUT.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    drop(runtime);
+    bail!(
+        "the Astromesh runtime ({}) {problem}; last lines of {}:\n{}",
+        cfg.core,
+        log_path.display(),
+        log_tail(&log_path)
+    )
+}
+
+/// A port that was free on `127.0.0.1` a moment ago.
+fn free_port() -> Result<u16> {
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .context("cannot find a free port on 127.0.0.1")?;
+    Ok(listener.local_addr()?.port())
+}
+
+/// The last lines of the runtime log (read from at most its last 16 KiB).
+fn log_tail(path: &Path) -> String {
+    const WINDOW: u64 = 16 * 1024;
+    let Ok(mut file) = File::open(path) else {
+        return "(no log)".into();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let _ = file.seek(SeekFrom::Start(len.saturating_sub(WINDOW)));
+    let mut bytes = vec![];
+    let _ = file.read_to_end(&mut bytes);
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    let tail = lines[lines.len().saturating_sub(LOG_TAIL_LINES)..].join("\n");
+    if tail.trim().is_empty() {
+        "(empty log)".into()
+    } else {
+        tail
+    }
+}
+
+/// No console window on Windows; its own process group on Unix, so the tree can be killed.
+#[cfg(windows)]
+fn detach(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(unix)]
+fn detach(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+}
+
+fn template(name: &str) -> Option<&'static str> {
+    match name {
+        "orrery-coder" => Some(include_str!("agents/orrery-coder.agent.yaml")),
+        "orrery-reviewer" => Some(include_str!("agents/orrery-reviewer.agent.yaml")),
+        "orrery-supervisor" => Some(include_str!("agents/orrery-supervisor.agent.yaml")),
+        _ => None,
+    }
+}
+
+/// The manifest of bundled agent `name`: its YAML template with the model from `cfg`, and the
+/// `orrery` MCP tool entry's `tools[]` (names in the template) expanded from Orrery's tool
+/// catalog, every writing tool listed in `confirm`.
+pub fn manifest(name: &str, cfg: &AstromeshConfig) -> Result<Value> {
+    let text = template(name).ok_or_else(|| anyhow!("unknown Orrery agent `{name}`"))?;
+    let mut doc: Value =
+        serde_yaml::from_str(text).with_context(|| format!("parsing the {name} template"))?;
+
+    let primary = doc
+        .pointer_mut("/spec/model/primary")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| anyhow!("{name}: template has no spec.model.primary"))?;
+    primary.insert("provider".into(), cfg.model_provider.clone().into());
+    primary.insert("model".into(), cfg.model_name.clone().into());
+
+    let entry = doc
+        .pointer_mut("/spec/tools")
+        .and_then(Value::as_array_mut)
+        .and_then(|tools| {
+            tools
+                .iter_mut()
+                .find(|t| t["type"] == "mcp" && t["name"] == "orrery")
+        })
+        .ok_or_else(|| anyhow!("{name}: template has no `orrery` mcp tool"))?;
+    let catalog = tool_catalog(true);
+    let mut tools = vec![];
+    let mut confirm = vec![];
+    for tool in entry["tools"].as_array().into_iter().flatten() {
+        let tool = tool
+            .as_str()
+            .ok_or_else(|| anyhow!("{name}: tool names in the template must be strings"))?;
+        let info = catalog
+            .iter()
+            .find(|i| i.name == tool)
+            .ok_or_else(|| anyhow!("{name}: `{tool}` is not one of Orrery's tools"))?;
+        tools.push(json!({
+            "name": info.name,
+            "description": info.description,
+            "input_schema": info.input_schema,
+            "writes": info.writes,
+        }));
+        if info.writes {
+            confirm.push(info.name);
+        }
+    }
+    entry["tools"] = tools.into();
+    entry["confirm"] = confirm.into();
+    Ok(doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::{PaneBridge, tool_catalog};
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+
+    fn orrery_entry(manifest: &Value) -> &Value {
+        manifest["spec"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["type"] == "mcp" && t["name"] == "orrery")
+            .expect("an orrery mcp tool entry")
+    }
+
+    const WRITE_TOOLS: [&str; 5] = [
+        "write_file",
+        "edit_file",
+        "run_command",
+        "send_to_pane",
+        "spawn_pane",
+    ];
+
+    #[test]
+    fn manifest_lists_catalog_tools_and_confirms_all_writes() {
+        let expected: [(&str, &[&str]); 3] = [
+            (
+                "orrery-coder",
+                &[
+                    "read_file",
+                    "write_file",
+                    "edit_file",
+                    "list_files",
+                    "grep",
+                    "run_command",
+                ],
+            ),
+            (
+                "orrery-reviewer",
+                &["read_file", "list_files", "grep", "run_command"],
+            ),
+            (
+                "orrery-supervisor",
+                &[
+                    "list_panes",
+                    "read_pane",
+                    "send_to_pane",
+                    "spawn_pane",
+                    "wait_pane",
+                    "read_file",
+                    "grep",
+                ],
+            ),
+        ];
+        let catalog = tool_catalog(true);
+        for (agent, names) in expected {
+            let m = manifest(agent, &AstromeshConfig::default()).unwrap();
+            assert_eq!(m["metadata"]["name"], agent);
+            let entry = orrery_entry(&m);
+            assert_eq!(entry["connection"], "orrery");
+            assert_eq!(entry["path"], "/mcp");
+            assert_eq!(entry["auth"], serde_json::json!({"scheme": "bearer"}));
+            let tools = entry["tools"].as_array().unwrap();
+            let listed: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+            assert_eq!(listed, names, "{agent}");
+            for t in tools {
+                let info = catalog.iter().find(|i| i.name == t["name"]).unwrap();
+                assert_eq!(t["description"], info.description);
+                assert_eq!(t["input_schema"], info.input_schema);
+                assert_eq!(t["input_schema"]["type"], "object");
+                assert_eq!(t["writes"], info.writes);
+            }
+            let confirm: Vec<&str> = entry["confirm"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c.as_str().unwrap())
+                .collect();
+            let writes: Vec<&str> = tools
+                .iter()
+                .filter(|t| t["writes"] == true)
+                .map(|t| t["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(confirm, writes, "{agent}");
+            for w in WRITE_TOOLS {
+                assert_eq!(listed.contains(&w), confirm.contains(&w), "{agent}: {w}");
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_injects_model() {
+        let cfg = AstromeshConfig {
+            model_provider: "openai".into(),
+            model_name: "gpt-test".into(),
+            ..AstromeshConfig::default()
+        };
+        for agent in AGENTS {
+            let m = manifest(agent, &cfg).unwrap();
+            assert_eq!(m["spec"]["model"]["primary"]["provider"], "openai");
+            assert_eq!(m["spec"]["model"]["primary"]["model"], "gpt-test");
+        }
+        assert!(manifest("nope", &cfg).is_err());
+    }
+
+    /// A request the stub saw: method, URL, body.
+    type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
+
+    /// A stub runtime on `127.0.0.1`: answers each request with `answer(method, url)`.
+    fn stub(answer: fn(&str, &str) -> u16) -> (String, Seen) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let seen: Seen = Arc::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for mut request in server.incoming_requests() {
+                let mut body = String::new();
+                let _ = request.as_reader().read_to_string(&mut body);
+                let method = request.method().to_string();
+                let path = request.url().to_string();
+                let status = answer(&method, &path);
+                log.lock().unwrap().push((method, path, body));
+                let response =
+                    tiny_http::Response::from_string("{\"agents\": []}").with_status_code(status);
+                let _ = request.respond(response);
+            }
+        });
+        (url, seen)
+    }
+
+    fn empty_path() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn url_config_skips_spawn() {
+        let (url, seen) = stub(|_, _| 200);
+        let project = tempfile::tempdir().unwrap();
+        let no_uvx = empty_path();
+        let cfg = AstromeshConfig {
+            url: Some(format!("{url}/")),
+            ..AstromeshConfig::default()
+        };
+        let runtime = connect_in(&cfg, project.path(), None, no_uvx.path().as_os_str()).unwrap();
+        assert_eq!(runtime.base_url, url);
+        assert!(!project.path().join(".orrery").join(LOG_FILE).exists());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].0, "GET");
+        assert_eq!(seen[0].1, "/v1/agents");
+
+        // ASTROMESH_URL works the same when the config has none.
+        let (url, _) = stub(|_, _| 200);
+        let runtime = connect_in(
+            &AstromeshConfig::default(),
+            project.path(),
+            Some(url.clone()),
+            no_uvx.path().as_os_str(),
+        )
+        .unwrap();
+        assert_eq!(runtime.base_url, url);
+    }
+
+    #[test]
+    fn url_that_does_not_answer_is_an_error() {
+        let (url, _) = stub(|_, _| 503);
+        let project = tempfile::tempdir().unwrap();
+        let cfg = AstromeshConfig {
+            url: Some(url.clone()),
+            ..AstromeshConfig::default()
+        };
+        let Err(e) = connect_in(&cfg, project.path(), None, empty_path().path().as_os_str()) else {
+            panic!("a runtime answering 503 is not ready");
+        };
+        assert!(format!("{e:#}").contains(&url), "{e:#}");
+    }
+
+    #[test]
+    fn missing_uvx_gives_clear_error() {
+        let project = tempfile::tempdir().unwrap();
+        let no_uvx = empty_path();
+        let Err(e) = connect_in(
+            &AstromeshConfig::default(),
+            project.path(),
+            None,
+            no_uvx.path().as_os_str(),
+        ) else {
+            panic!("connect must fail without uvx");
+        };
+        let msg = format!("{e:#}");
+        assert!(msg.contains("uvx"), "{msg}");
+        assert!(msg.contains("[astromesh] url"), "{msg}");
+    }
+
+    fn mcp_with_panes(root: &Path) -> McpServer {
+        let (tx, _rx) = mpsc::channel();
+        McpServer::start(root.to_path_buf(), Some(PaneBridge(tx))).unwrap()
+    }
+
+    #[test]
+    fn register_put_on_409() {
+        // The create answers 409; the replace and the deploys pass.
+        let (url, seen) = stub(|method, path| {
+            if method == "POST" && path == "/v1/agents" {
+                409
+            } else {
+                200
+            }
+        });
+        let project = tempfile::tempdir().unwrap();
+        let mcp = mcp_with_panes(project.path());
+        let cfg = AstromeshConfig {
+            url: Some(url),
+            ..AstromeshConfig::default()
+        };
+        let runtime =
+            connect_in(&cfg, project.path(), None, empty_path().path().as_os_str()).unwrap();
+        let names = runtime.register_agents(&mcp, &cfg).unwrap();
+        assert_eq!(names, AGENTS);
+        let seen = seen.lock().unwrap();
+        let calls: Vec<(&str, &str)> = seen[1..]
+            .iter()
+            .map(|(m, p, _)| (m.as_str(), p.as_str()))
+            .collect();
+        let mut expected = vec![];
+        for agent in AGENTS {
+            expected.push(("POST", "/v1/agents".to_string()));
+            expected.push(("PUT", format!("/v1/agents/{agent}")));
+            expected.push(("POST", format!("/v1/agents/{agent}/deploy")));
+        }
+        let expected: Vec<(&str, &str)> = expected.iter().map(|(m, p)| (*m, p.as_str())).collect();
+        assert_eq!(calls, expected);
+        // POST and PUT carry the full manifest; the token never appears in it.
+        let put: Value = serde_json::from_str(&seen[2].2).unwrap();
+        assert_eq!(put, manifest(AGENTS[0], &cfg).unwrap());
+        assert!(seen.iter().all(|(_, _, body)| !body.contains(&mcp.token)));
+    }
+
+    #[test]
+    fn register_reports_a_rejected_manifest() {
+        let (url, _) = stub(|method, path| match (method, path.ends_with("/deploy")) {
+            ("POST", true) => 400,
+            ("POST", false) => 201,
+            _ => 200,
+        });
+        let project = tempfile::tempdir().unwrap();
+        let mcp = mcp_with_panes(project.path());
+        let cfg = AstromeshConfig {
+            url: Some(url),
+            ..AstromeshConfig::default()
+        };
+        let runtime =
+            connect_in(&cfg, project.path(), None, empty_path().path().as_os_str()).unwrap();
+        let Err(e) = runtime.register_agents(&mcp, &cfg) else {
+            panic!("a rejected deploy must fail");
+        };
+        let msg = format!("{e:#}");
+        assert!(msg.contains("orrery-coder") && msg.contains("400"), "{msg}");
+    }
+
+    #[test]
+    fn register_skips_supervisor_without_pane_tools() {
+        let (url, _) = stub(|method, _| if method == "POST" { 201 } else { 200 });
+        let project = tempfile::tempdir().unwrap();
+        let mcp = McpServer::start(project.path().to_path_buf(), None).unwrap();
+        let cfg = AstromeshConfig {
+            url: Some(url),
+            ..AstromeshConfig::default()
+        };
+        let runtime =
+            connect_in(&cfg, project.path(), None, empty_path().path().as_os_str()).unwrap();
+        let names = runtime.register_agents(&mcp, &cfg).unwrap();
+        assert_eq!(names, ["orrery-coder", "orrery-reviewer"]);
+    }
+
+    #[test]
+    fn connections_point_at_the_mcp_server_with_its_token() {
+        let (url, _) = stub(|_, _| 200);
+        let project = tempfile::tempdir().unwrap();
+        let mcp = mcp_with_panes(project.path());
+        let cfg = AstromeshConfig {
+            url: Some(url),
+            ..AstromeshConfig::default()
+        };
+        let runtime =
+            connect_in(&cfg, project.path(), None, empty_path().path().as_os_str()).unwrap();
+        assert_eq!(
+            runtime.connections(&mcp),
+            serde_json::json!({"orrery": {
+                "base_url": format!("http://127.0.0.1:{}", mcp.port),
+                "credential": mcp.token,
+            }})
+        );
+    }
+
+    /// Starts the real core with `uvx` and registers the agents. Needs `uv` and a core with
+    /// Tasks 1–3: `ORRERY_CORE=D:\monaccode\astromesh` (the `[mcp]` extra is added here).
+    #[test]
+    #[ignore = "needs uv and a local Astromesh core (ORRERY_CORE)"]
+    fn registers_on_real_core() {
+        let core = std::env::var("ORRERY_CORE").expect("ORRERY_CORE = path to the core");
+        let project = tempfile::tempdir().unwrap();
+        let cfg = AstromeshConfig {
+            core: format!("{core}[mcp]"),
+            ..AstromeshConfig::default()
+        };
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let runtime = connect_in(&cfg, project.path(), None, &path).unwrap();
+        let mcp = mcp_with_panes(project.path());
+        let names = runtime.register_agents(&mcp, &cfg).unwrap();
+        assert_eq!(names, AGENTS);
+    }
+
+    /// A core spec uv cannot install fails with uv's reason in the error. Needs uv and network.
+    #[test]
+    #[ignore = "needs uv and network"]
+    fn missing_core_package_shows_log_tail() {
+        let project = tempfile::tempdir().unwrap();
+        let cfg = AstromeshConfig {
+            core: "astromesh[mcp]==0.0.0".into(),
+            ..AstromeshConfig::default()
+        };
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let Err(e) = connect_in(&cfg, project.path(), None, &path) else {
+            panic!("astromesh 0.0.0 does not exist");
+        };
+        let msg = format!("{e:#}");
+        assert!(msg.contains("exited") && msg.contains("0.0.0"), "{msg}");
+        assert!(msg.contains("No solution found"), "{msg}");
+    }
+}

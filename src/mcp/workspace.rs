@@ -444,11 +444,11 @@ fn shell(command: &str) -> Command {
 /// Unix: the child leads its own process group (`process_group(0)`); `kill` sends
 /// `SIGKILL` to the group.
 #[cfg(windows)]
-struct ProcessTree(Option<windows_sys::Win32::Foundation::HANDLE>);
+pub(crate) struct ProcessTree(Option<windows_sys::Win32::Foundation::HANDLE>);
 
 #[cfg(windows)]
 impl ProcessTree {
-    fn adopt(child: &std::process::Child) -> Self {
+    pub(crate) fn adopt(child: &std::process::Child) -> Self {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::JobObjects::{
@@ -479,7 +479,7 @@ impl ProcessTree {
         }
     }
 
-    fn kill(&self, child: &mut std::process::Child) {
+    pub(crate) fn kill(&self, child: &mut std::process::Child) {
         if let Some(job) = self.0 {
             // SAFETY: `job` is a live job handle owned by `self`.
             unsafe {
@@ -503,15 +503,15 @@ impl Drop for ProcessTree {
 }
 
 #[cfg(unix)]
-struct ProcessTree(u32);
+pub(crate) struct ProcessTree(u32);
 
 #[cfg(unix)]
 impl ProcessTree {
-    fn adopt(child: &std::process::Child) -> Self {
+    pub(crate) fn adopt(child: &std::process::Child) -> Self {
         ProcessTree(child.id())
     }
 
-    fn kill(&self, child: &mut std::process::Child) {
+    pub(crate) fn kill(&self, child: &mut std::process::Child) {
         let _ = Command::new("kill")
             .args(["-KILL", &format!("-{}", self.0)])
             .stdin(Stdio::null())

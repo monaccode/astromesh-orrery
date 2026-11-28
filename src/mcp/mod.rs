@@ -38,6 +38,7 @@ pub use panes::PaneBridge;
 pub struct McpServer {
     pub port: u16,
     pub token: String,
+    serves_panes: bool,
     shutdown: CancellationToken,
     thread: Option<JoinHandle<()>>,
 }
@@ -54,6 +55,7 @@ impl McpServer {
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
         let shutdown = CancellationToken::new();
+        let serves_panes = panes.is_some();
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -78,6 +80,7 @@ impl McpServer {
         Ok(McpServer {
             port,
             token,
+            serves_panes,
             shutdown,
             thread: Some(thread),
         })
@@ -86,6 +89,11 @@ impl McpServer {
     /// `http://127.0.0.1:<port>/mcp`
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}/mcp", self.port)
+    }
+
+    /// Whether the pane tools are served (the server was started with a [`PaneBridge`]).
+    pub fn serves_panes(&self) -> bool {
+        self.serves_panes
     }
 }
 

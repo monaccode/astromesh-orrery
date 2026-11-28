@@ -26,6 +26,23 @@
   pendientes y se re-chequean hasta que coinciden, el panel sale o se cierra, o vence el timeout.
   Cada llamada tiene plazo (5 s, o el timeout de la espera + 2 s) y si el loop no contesta vuelve
   "Orrery did not answer in time"; las regex de `wait_pane` compilan con un tope de 1 MiB.
+- Enlace con el runtime de Astromesh (`orrery::runtime`) y sección `[astromesh]` en
+  `.orrery/session.toml` (`url`, `core`, `model_provider`, `model_name`). `Runtime::connect` usa
+  `url` (o `ASTROMESH_URL`) si responde `GET /v1/agents`; si no, arranca
+  `uvx --from <core> uvicorn astromesh.api.main:app` en un puerto libre de `127.0.0.1`, con
+  `ASTROMESH_MCP_ALLOW_LOOPBACK=1`, sin persistir agentes y con la salida en
+  `.orrery/astromesh.log`; espera hasta 60 s y, si no levanta o sale antes, el error trae la cola
+  del log. Sin `uvx` en el PATH el error lo dice y sugiere `[astromesh] url`. El proceso (y lo que
+  lanza) muere al soltar el `Runtime`; en Windows corre sin ventana. `core` por defecto es
+  `astromesh[mcp]==0.76.0`, que todavía no está en PyPI: hasta entonces, apuntarlo a un checkout
+  local (`D:\astromesh[mcp]`).
+- Agentes de Orrery `orrery-coder` (edita y corre comandos), `orrery-reviewer` (solo lee y
+  responde "approved" o la lista de cambios) y `orrery-supervisor` (coordina paneles), como
+  plantillas YAML embebidas. Al registrarlos, la tool `orrery` (`type: mcp`) toma descripciones y
+  schemas del catálogo de tools y lista en `confirm` toda tool que escribe; el modelo sale de la
+  config. `register_agents` hace POST (PUT si hay 409) y deploy de cada uno, y reporta el rechazo
+  del runtime. `Runtime::connections` arma el bundle por corrida (`orrery` → `base_url` del
+  servidor MCP + token), que nunca se guarda en los manifiestos.
 
 ## [0.0.1] - 2026-11-27
 

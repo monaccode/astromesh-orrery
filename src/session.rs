@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
+use crate::runtime::AstromeshConfig;
+
 const CURRENT_VERSION: u32 = 1;
 const SESSION_FILE: &str = ".orrery/session.toml";
 
@@ -59,6 +61,9 @@ pub struct Session {
     pub idle_ms: u64,
     #[serde(default)]
     pub tabs: Vec<Tab>,
+    /// How Orrery reaches the Astromesh runtime for native agents.
+    #[serde(default)]
+    pub astromesh: AstromeshConfig,
 }
 
 fn default_leader() -> String {
@@ -87,6 +92,7 @@ impl Session {
                     label: None,
                 }],
             }],
+            astromesh: AstromeshConfig::default(),
         }
     }
 
@@ -339,6 +345,27 @@ mod tests {
         assert_eq!(warning, None);
         assert_eq!(loaded.tabs[0].panes[0].kind, PaneKind::Codex);
         assert_eq!(loaded.leader, "ctrl+space");
+    }
+
+    #[test]
+    fn astromesh_section_is_optional_and_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let orrery = dir.path().join(".orrery");
+        fs::create_dir_all(&orrery).unwrap();
+        fs::write(orrery.join("session.toml"), "version = 1\n").unwrap();
+        let (loaded, _) = Session::load(dir.path());
+        assert_eq!(loaded.astromesh, AstromeshConfig::default());
+        fs::write(
+            orrery.join("session.toml"),
+            "version = 1\n[astromesh]\ncore = 'D:\\core[mcp]'\nmodel_name = \"m\"\n",
+        )
+        .unwrap();
+        let (loaded, warning) = Session::load(dir.path());
+        assert_eq!(warning, None);
+        assert_eq!(loaded.astromesh.core, r"D:\core[mcp]");
+        assert_eq!(loaded.astromesh.model_name, "m");
+        assert_eq!(loaded.astromesh.model_provider, "ollama");
+        assert_eq!(loaded.astromesh.url, None);
     }
 
     #[test]

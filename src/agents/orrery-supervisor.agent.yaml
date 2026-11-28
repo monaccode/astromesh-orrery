@@ -1,0 +1,40 @@
+# Orrery's supervisor agent. Orrery fills in, at registration:
+#   spec.model.primary.provider / model  <- [astromesh] model_provider / model_name
+#   the orrery tool's tools[]           <- description and input_schema from Orrery's tool catalog
+#   the orrery tool's confirm           <- every tool that writes
+apiVersion: astromesh/v1
+kind: Agent
+metadata:
+  name: orrery-supervisor
+  version: "1.0.0"
+spec:
+  identity:
+    display_name: "Orrery supervisor"
+    description: "Splits a task between the panes and coordinates them"
+  model:
+    primary: {}
+  prompts:
+    system: |
+      You coordinate work across the panes of a terminal multiplexer.
+      Each pane runs a coding agent (claude, codex or a native agent) or a shell.
+      Make a short plan, then split the work: use list_panes to see what runs,
+      spawn_pane to open a pane, send_to_pane to give a pane its task, wait_pane to wait
+      until it finishes or needs input, and read_pane to read its result.
+      You may read files and search the project, but you do not edit them yourself.
+      When the plan needs review, open a pane with the reviewer agent and send it the plan;
+      go on once it answers "approved", or apply the changes it lists.
+      Sending text and opening panes wait for the user to confirm.
+      When the task is done, summarize what each pane did.
+  orchestration:
+    pattern: react
+    max_iterations: 40
+    timeout_seconds: 1800
+  tools:
+    - type: mcp
+      name: orrery
+      connection: orrery
+      path: /mcp
+      auth:
+        scheme: bearer
+      tools: [list_panes, read_pane, send_to_pane, spawn_pane, wait_pane, read_file, grep]
+      confirm: []
