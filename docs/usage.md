@@ -1,8 +1,9 @@
 # Using Orrery
 
 Orrery is a console multiplexer: several coding-agent CLIs (or shells) side by side in one
-terminal, with a session saved per project. v1 adds Astromesh agent panes (see below). Windows 11, macOS and Linux are supported; Windows 11
-is where the v0 acceptance is run.
+terminal, with a session saved per project. v1 adds Astromesh agent panes (see below). Windows 11,
+macOS and Linux are supported; Windows 11 is where the acceptance is run
+([v0](v0-acceptance.md), [v1](v1-acceptance.md)).
 
 ## Install
 
@@ -120,7 +121,7 @@ model_name = "llama3.1:8b"             # model of every bundled agent
   Orrery runs `uvx --from <core> uvicorn astromesh.api.main:app` on a free port of `127.0.0.1`,
   writes its output to `.orrery/astromesh.log` and stops it when you quit. `uv` must be on `PATH`.
 - **Until 0.76.0 is published**, the default `core` cannot be installed. Set `core` to a local
-  checkout of the Astromesh core that has the Orrery changes (for example `core = 'D:stromesh[mcp]'`),
+  checkout of the Astromesh core that has the Orrery changes (for example `core = 'D:\monaccode\astromesh[mcp]'`),
   or set `url` to a runtime you already run, started with `ASTROMESH_MCP_ALLOW_LOOPBACK=1`.
 - Provider keys are read by the runtime from its environment (for example `OPENAI_API_KEY`), so
   export them before starting Orrery. Nothing is written to `session.toml`.
