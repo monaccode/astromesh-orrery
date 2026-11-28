@@ -71,25 +71,42 @@ struct Started {
 }
 
 impl Drop for Runtime {
+    /// Kills the tree, then reaps. A process `try_wait` already reaped is not group-killed: its
+    /// id may belong to someone else by now.
     fn drop(&mut self) {
         if let Some(mut started) = self.child.take() {
-            started.tree.kill(&mut started.child);
+            if !matches!(started.child.try_wait(), Ok(Some(_))) {
+                started.tree.kill(&mut started.child);
+            }
             let _ = started.child.wait();
         }
     }
 }
 
-/// Stops a runtime Orrery is still starting, from another thread: filled as soon as the
+/// Stops a runtime Orrery is still starting, from another thread: armed as soon as the
 /// process is spawned, so it can be killed before [`Runtime`] exists to be dropped.
 #[derive(Clone, Default)]
-pub struct KillSwitch(Arc<Mutex<Option<u32>>>);
+pub struct KillSwitch(Arc<Mutex<Switch>>);
+
+#[derive(Default)]
+struct Switch {
+    /// The process group to kill (Unix; always `None` on Windows).
+    group: Option<u32>,
+    /// [`KillSwitch::kill`] ran: a runtime started after it is killed at once.
+    cancelled: bool,
+}
 
 impl KillSwitch {
-    /// Kills the started runtime's process tree, if one was spawned. Unix: `SIGKILL` to its
-    /// process group. Windows: nothing to do, the job object (`KILL_ON_JOB_CLOSE`) ends the tree
-    /// when Orrery's process exits or the starting thread drops it.
+    /// Kills the started runtime's process tree, if one was spawned, and marks the switch so a
+    /// runtime spawned after this is killed as soon as it is armed. Unix: `SIGKILL` to its
+    /// process group. Windows: nothing to kill here, the job object (`KILL_ON_JOB_CLOSE`) ends
+    /// the tree when Orrery's process exits or the starting thread drops it.
     pub fn kill(&self) {
-        let group = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let group = {
+            let mut s = self.lock();
+            s.cancelled = true;
+            s.group.take()
+        };
         #[cfg(unix)]
         if let Some(pgid) = group {
             crate::mcp::workspace::kill_group(pgid);
@@ -101,12 +118,32 @@ impl KillSwitch {
     /// The process group the switch would kill.
     #[cfg(unix)]
     pub fn armed(&self) -> Option<u32> {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.lock().group
     }
 
-    #[cfg(unix)]
-    fn arm(&self, pgid: u32) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(pgid);
+    /// Whether [`KillSwitch::kill`] already ran.
+    fn cancelled(&self) -> bool {
+        self.lock().cancelled
+    }
+
+    /// Records the group of a runtime just spawned. `false` when the switch was already
+    /// killed: the caller must stop that runtime itself.
+    fn arm(&self, group: Option<u32>) -> bool {
+        let mut s = self.lock();
+        if s.cancelled {
+            return false;
+        }
+        s.group = group;
+        true
+    }
+
+    /// Forgets the group, before the runtime is dropped (and reaped) by its owner.
+    fn disarm(&self) {
+        self.lock().group = None;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Switch> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -278,8 +315,12 @@ fn start(
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let port = free_port()?;
     let log_path = dir.join(LOG_FILE);
-    let log =
-        File::create(&log_path).with_context(|| format!("creating {}", log_path.display()))?;
+    File::create(&log_path).with_context(|| format!("creating {}", log_path.display()))?;
+    // Append mode, so a warning Orrery adds after the spawn is not overwritten by the runtime.
+    let log = fs::OpenOptions::new()
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("opening {}", log_path.display()))?;
     let config_dir = runtime_config_tree(&dir)?;
 
     let mut cmd = Command::new(&uvx);
@@ -303,19 +344,31 @@ fn start(
         .stdout(log.try_clone().context("opening the runtime log")?)
         .stderr(log);
     detach(&mut cmd);
+    if kill.cancelled() {
+        bail!("Orrery is quitting: the Astromesh runtime was not started");
+    }
     let child = cmd
         .spawn()
         .with_context(|| format!("starting {}", uvx.display()))?;
     let tree = ProcessTree::adopt(&child);
+    if !tree.contained() {
+        warn_in_log(&log_path, crate::mcp::workspace::UNCONTAINED);
+    }
     #[cfg(unix)]
-    kill.arm(tree.group());
+    let group = Some(tree.group());
     #[cfg(windows)]
-    let _ = kill;
+    let group = None;
+    let armed = kill.arm(group);
     let mut runtime = Runtime {
         base_url: format!("http://127.0.0.1:{port}"),
         http: http_agent(Duration::from_secs(30)),
         child: Some(Started { child, tree }),
     };
+    if !armed {
+        // Killed between the check above and the spawn: nobody else will stop this one.
+        drop(runtime);
+        bail!("Orrery is quitting: the Astromesh runtime was stopped as it started");
+    }
 
     let probe = http_agent(Duration::from_secs(2));
     let deadline = Instant::now() + READY_TIMEOUT;
@@ -336,6 +389,8 @@ fn start(
         }
         std::thread::sleep(Duration::from_millis(250));
     };
+    // The process may be reaped already: its group id must not stay in the switch.
+    kill.disarm();
     drop(runtime);
     bail!(
         "the Astromesh runtime ({}) {problem}; last lines of {}:\n{}",
@@ -356,6 +411,14 @@ fn runtime_config_tree(dir: &Path) -> Result<std::path::PathBuf> {
     let agents = config.join("agents");
     fs::create_dir_all(&agents).with_context(|| format!("creating {}", agents.display()))?;
     Ok(config)
+}
+
+/// Appends a `orrery: warning:` line to the runtime log (best effort).
+fn warn_in_log(log_path: &Path, warning: &str) {
+    use std::io::Write;
+    if let Ok(mut log) = fs::OpenOptions::new().append(true).open(log_path) {
+        let _ = writeln!(log, "orrery: warning: {warning}");
+    }
 }
 
 /// A port that was free on `127.0.0.1` a moment ago.
@@ -739,6 +802,77 @@ mod tests {
             empty_path().path().as_os_str(),
         );
         assert!(runtime.is_ok(), "{:#}", runtime.err().unwrap());
+    }
+
+    #[test]
+    fn a_killed_switch_refuses_to_arm() {
+        let kill = KillSwitch::default();
+        assert!(!kill.cancelled());
+        assert!(kill.arm(None));
+        kill.disarm();
+        kill.kill();
+        assert!(kill.cancelled());
+        assert!(
+            !kill.arm(None),
+            "a runtime armed after kill() must be stopped by its starter"
+        );
+    }
+
+    /// A fake `uvx` in a fresh PATH dir that runs `script`.
+    #[cfg(unix)]
+    fn fake_uvx(script: &str) -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        let uvx = bin.path().join("uvx");
+        fs::write(&uvx, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&uvx, fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    /// `kill()` before the runtime is spawned (Orrery quit while the MCP server was starting):
+    /// the start refuses to spawn it.
+    #[cfg(unix)]
+    #[test]
+    fn killed_before_spawn_starts_nothing() {
+        let project = tempfile::tempdir().unwrap();
+        let marker = project.path().join("ran");
+        let bin = fake_uvx(&format!("touch '{}'\nsleep 300", marker.display()));
+        let kill = KillSwitch::default();
+        kill.kill();
+        let Err(e) = connect_watched_in(
+            &AstromeshConfig::default(),
+            project.path(),
+            None,
+            bin.path().as_os_str(),
+            &kill,
+        ) else {
+            panic!("a killed switch must not start a runtime");
+        };
+        assert!(format!("{e:#}").contains("quitting"), "{e:#}");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!marker.exists(), "the runtime was spawned");
+        assert_eq!(kill.armed(), None);
+    }
+
+    /// A runtime that exits before it is ready is reaped by `start`; its group id must not stay
+    /// in the switch, where a later `kill()` would signal whoever reuses it.
+    #[cfg(unix)]
+    #[test]
+    fn a_runtime_that_exits_is_disarmed() {
+        let project = tempfile::tempdir().unwrap();
+        let bin = fake_uvx("exit 3");
+        let kill = KillSwitch::default();
+        let Err(e) = connect_watched_in(
+            &AstromeshConfig::default(),
+            project.path(),
+            None,
+            bin.path().as_os_str(),
+            &kill,
+        ) else {
+            panic!("the fake runtime exits");
+        };
+        assert!(format!("{e:#}").contains("exited"), "{e:#}");
+        assert_eq!(kill.armed(), None);
     }
 
     #[test]

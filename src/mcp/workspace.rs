@@ -373,6 +373,7 @@ pub fn run_command(
         .spawn()
         .map_err(|e| format!("cannot start command: {e}"))?;
     let tree = ProcessTree::adopt(&child);
+    let warning = (!tree.contained()).then_some(UNCONTAINED);
 
     let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let overflow = Arc::new(Mutex::new(false));
@@ -434,7 +435,11 @@ pub fn run_command(
         output.push_str(TRUNCATED);
     }
     let exit_code = status.and_then(|s| s.code());
-    Ok(json!({ "exit_code": exit_code, "output": output, "timed_out": timed_out }).to_string())
+    let mut result = json!({ "exit_code": exit_code, "output": output, "timed_out": timed_out });
+    if let Some(w) = warning {
+        result["warning"] = w.into();
+    }
+    Ok(result.to_string())
 }
 
 #[cfg(windows)]
@@ -455,6 +460,9 @@ fn shell(command: &str) -> Command {
     cmd.arg("-c").arg(command).process_group(0);
     cmd
 }
+
+/// What [`ProcessTree::contained`] being `false` means, for the warning that reports it.
+pub(crate) const UNCONTAINED: &str = "could not put the process in a Windows job object:      what it starts may outlive a timeout or Orrery itself";
 
 /// The command's process and everything it starts.
 ///
@@ -500,6 +508,12 @@ impl ProcessTree {
         }
     }
 
+    /// Whether the tree is in a job object. `false` when the job could not be created or
+    /// the child could not be assigned to it: `kill` then only reaches the child itself.
+    pub(crate) fn contained(&self) -> bool {
+        self.0.is_some()
+    }
+
     pub(crate) fn kill(&self, child: &mut std::process::Child) {
         if let Some(job) = self.0 {
             // SAFETY: `job` is a live job handle owned by `self`.
@@ -535,6 +549,11 @@ pub(crate) struct ProcessTree(u32);
 impl ProcessTree {
     pub(crate) fn adopt(child: &std::process::Child) -> Self {
         ProcessTree(child.id())
+    }
+
+    /// Always: the process group holds the whole tree.
+    pub(crate) fn contained(&self) -> bool {
+        true
     }
 
     pub(crate) fn kill(&self, child: &mut std::process::Child) {

@@ -84,6 +84,12 @@
   `ASTROMESH_CONFIG_DIR=.orrery/runtime-config/` (un árbol vacío que se recrea en cada arranque) y
   sin `ASTROMESH_SKIP_RUNTIME` heredado. Antes caía en la config empaquetada con el core y levantaba
   sus agentes de ejemplo en el mismo proceso, con el opt-in de loopback activo.
+- Carreras al apagar el runtime que arranca Orrery: salir antes de que el proceso exista (mientras
+  arranca el servidor MCP) deja el interruptor marcado y el arranque ya no lanza el runtime, o lo
+  mata apenas lo lanzó; un runtime que salió antes de estar listo se desarma antes de soltarlo, y
+  al soltar un `Runtime` ya cosechado no se mata su grupo (el id puede ser de otro proceso). Si en
+  Windows no se puede crear el job object, queda un aviso en `.orrery/astromesh.log` y en el
+  resultado de `run_command` (`warning`).
 
 ## [0.0.1] - 2026-11-27
 
