@@ -80,6 +80,10 @@
 - `[astromesh] url` y `ASTROMESH_URL` solo aceptan `http://` en `127.0.0.1`, `[::1]` o
   `localhost`: cada corrida le pasa al runtime el token del servidor MCP (y con él los archivos y la
   shell del proyecto), así que otro host se rechaza con un error que lo nombra y explica por qué.
+- El runtime que arranca Orrery solo carga los agentes de Orrery: corre con
+  `ASTROMESH_CONFIG_DIR=.orrery/runtime-config/` (un árbol vacío que se recrea en cada arranque) y
+  sin `ASTROMESH_SKIP_RUNTIME` heredado. Antes caía en la config empaquetada con el core y levantaba
+  sus agentes de ejemplo en el mismo proceso, con el opt-in de loopback activo.
 
 ## [0.0.1] - 2026-11-27
 

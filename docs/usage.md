@@ -120,6 +120,8 @@ model_name = "llama3.1:8b"             # model of every bundled agent
 - With `url` (or the `ASTROMESH_URL` environment variable) Orrery uses that runtime. Without it,
   Orrery runs `uvx --from <core> uvicorn astromesh.api.main:app` on a free port of `127.0.0.1`,
   writes its output to `.orrery/astromesh.log` and stops it when you quit. `uv` must be on `PATH`.
+  That runtime reads its config from `.orrery/runtime-config/`, an empty tree Orrery recreates on
+  every start, so the only agents it runs are Orrery's.
 - `url` must be `http://` on `127.0.0.1`, `[::1]` or `localhost`; any other host is refused with
   an error naming it. Every run hands the runtime the MCP server's token, and with it the project's
   files and shell, so Orrery only talks to a runtime on the same machine.

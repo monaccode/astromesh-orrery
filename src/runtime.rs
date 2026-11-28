@@ -26,6 +26,8 @@ pub const AGENTS: [&str; 3] = ["orrery-coder", "orrery-reviewer", "orrery-superv
 
 /// Where a runtime Orrery starts writes its output, under `<project>/.orrery/`.
 const LOG_FILE: &str = "astromesh.log";
+/// The config tree of a runtime Orrery starts, under `<project>/.orrery/`.
+const RUNTIME_CONFIG_DIR: &str = "runtime-config";
 /// How long a started runtime has to answer `GET /v1/agents` (the first `uvx` run installs).
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 /// Lines of the runtime log quoted in an error.
@@ -278,16 +280,22 @@ fn start(
     let log_path = dir.join(LOG_FILE);
     let log =
         File::create(&log_path).with_context(|| format!("creating {}", log_path.display()))?;
+    let config_dir = runtime_config_tree(&dir)?;
 
     let mut cmd = Command::new(&uvx);
     cmd.args(["--from", &cfg.core, "uvicorn", "astromesh.api.main:app"])
         .args(["--host", "127.0.0.1", "--port", &port.to_string()])
-        // Not the project: a `config/` there would become the runtime's config tree.
+        // Not the project: a `config/` there is no concern of the runtime's.
         .current_dir(&dir)
+        // An empty config tree: the runtime loads no agent but the ones Orrery registers. Without
+        // it the core falls back to the config bundled with the package, whose agents would share
+        // the process (and the loopback opt-in below) with Orrery's.
+        .env("ASTROMESH_CONFIG_DIR", &config_dir)
+        .env_remove("ASTROMESH_SKIP_RUNTIME")
         .env("ASTROMESH_MCP_ALLOW_LOOPBACK", "1")
         .env("ASTROMESH_LOG_LEVEL", "WARNING")
-        // The agents are registered on every start; persisting them would write into the
-        // installed package's config (uv's cache).
+        // The agents are registered on every start; persisting them would leave them in the
+        // config tree for the next start to load before Orrery registers its current ones.
         .env("ASTROMESH_PERSIST_AGENTS", "0")
         // Plain text in the log, so its tail reads well in an error.
         .env("NO_COLOR", "1")
@@ -335,6 +343,19 @@ fn start(
         log_path.display(),
         log_tail(&log_path)
     )
+}
+
+/// Recreates `<dir>/runtime-config/`, the config tree of the runtime Orrery starts: an empty
+/// `agents/` and nothing else, so the runtime boots with no agent. Models are named inline in each
+/// manifest (`spec.model.primary`), so no `providers.yaml` is needed.
+fn runtime_config_tree(dir: &Path) -> Result<std::path::PathBuf> {
+    let config = dir.join(RUNTIME_CONFIG_DIR);
+    if config.exists() {
+        fs::remove_dir_all(&config).with_context(|| format!("clearing {}", config.display()))?;
+    }
+    let agents = config.join("agents");
+    fs::create_dir_all(&agents).with_context(|| format!("creating {}", agents.display()))?;
+    Ok(config)
 }
 
 /// A port that was free on `127.0.0.1` a moment ago.
@@ -854,6 +875,41 @@ mod tests {
         let mcp = mcp_with_panes(project.path());
         let names = runtime.register_agents(&mcp, &cfg).unwrap();
         assert_eq!(names, AGENTS);
+
+        // Only Orrery's agents: not the examples bundled with the core.
+        let get = |path: &str| -> Value {
+            runtime
+                .http
+                .get(&format!("{}{path}", runtime.base_url))
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap()
+        };
+        let listed = get("/v1/agents");
+        let mut listed: Vec<&str> = listed["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["name"].as_str().unwrap())
+            .collect();
+        listed.sort_unstable();
+        assert_eq!(listed, AGENTS);
+        let reviewer = get("/v1/agents/orrery-reviewer");
+        assert_eq!(orrery_entry(&reviewer)["confirm"], json!(["run_command"]));
+    }
+
+    #[test]
+    fn runtime_config_tree_is_empty_of_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join(RUNTIME_CONFIG_DIR).join("agents");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("old.agent.yaml"), "kind: Agent").unwrap();
+        let config = runtime_config_tree(dir.path()).unwrap();
+        assert_eq!(config, dir.path().join(RUNTIME_CONFIG_DIR));
+        let agents: Vec<_> = fs::read_dir(config.join("agents")).unwrap().collect();
+        assert!(agents.is_empty(), "{agents:?}");
     }
 
     /// A core spec uv cannot install fails with uv's reason in the error. Needs uv and network.
