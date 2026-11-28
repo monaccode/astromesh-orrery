@@ -1,3 +1,4 @@
+pub mod agent_pane;
 pub mod app;
 pub mod detect;
 pub mod keys;

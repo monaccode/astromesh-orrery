@@ -8,6 +8,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 
+use crate::agent_pane::{AgentPane, Line as ChatLine, line_text, pending_bar};
 use crate::app::{App, Mode};
 use crate::detect::PaneState;
 use crate::layout::{inner, pane_rects};
@@ -19,7 +20,17 @@ pub struct PaneView<'a> {
     pub id: PaneId,
     pub title: String,
     pub state: PaneState,
-    pub screen: &'a vt100::Screen,
+    pub body: Body<'a>,
+}
+
+/// What a pane shows inside its border.
+pub enum Body<'a> {
+    /// A process's emulated screen.
+    Screen(&'a vt100::Screen),
+    /// A chat with an Astromesh agent.
+    Agent(&'a AgentPane),
+    /// A message, e.g. while Astromesh starts or why a pane could not open.
+    Text(&'a str),
 }
 
 /// Renders a leader such as `ctrl+space`.
@@ -116,11 +127,24 @@ fn draw_panes(f: &mut Frame, app: &App, views: &[PaneView], body: Rect) {
         f.render_widget(block, rect);
         let Some(v) = view else { continue };
         let content = inner(rect);
-        render_screen(v.screen, content, f.buffer_mut());
-        if focused && !v.screen.hide_cursor() {
-            let (row, col) = v.screen.cursor_position();
-            if col < content.width && row < content.height {
-                f.set_cursor_position(Position::new(content.x + col, content.y + row));
+        match &v.body {
+            Body::Screen(screen) => {
+                render_screen(screen, content, f.buffer_mut());
+                if focused && !screen.hide_cursor() {
+                    let (row, col) = screen.cursor_position();
+                    if col < content.width && row < content.height {
+                        f.set_cursor_position(Position::new(content.x + col, content.y + row));
+                    }
+                }
+            }
+            Body::Agent(pane) => draw_agent(f, pane, content, focused),
+            Body::Text(text) => {
+                let rows: Vec<(String, Style)> = text
+                    .lines()
+                    .flat_map(|l| wrap(l, content.width))
+                    .map(|r| (r, Style::new()))
+                    .collect();
+                draw_rows(f, tail(rows, content.height), content);
             }
         }
     }
@@ -133,7 +157,8 @@ fn draw_status_bar(f: &mut Frame, app: &App, views: &[PaneView], area: Rect) {
             format!(" {l} n new · x close · w next waiting · q quit")
         }
         Mode::Leader => " LEADER".to_string(),
-        Mode::PickKind => " NEW: 1 claude 2 codex 3 shell".to_string(),
+        Mode::PickKind => " NEW: 1 claude 2 codex 3 shell 4 agent".to_string(),
+        Mode::PickAgent => " AGENT: 1 coder 2 reviewer 3 supervisor".to_string(),
     };
     let style = Style::new().fg(Color::Black).bg(Color::Gray);
     f.render_widget(Paragraph::new(left).style(style), area);
@@ -154,6 +179,96 @@ fn draw_status_bar(f: &mut Frame, app: &App, views: &[PaneView], area: Rect) {
                 .add_modifier(Modifier::BOLD);
             f.render_widget(Paragraph::new(text).style(warn), r);
         }
+    }
+}
+
+/// Splits `text` into rows of at most `width` characters (one empty row for empty text).
+fn wrap(text: &str, width: u16) -> Vec<String> {
+    let width = usize::from(width.max(1));
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return vec![String::new()];
+    }
+    chars.chunks(width).map(|c| c.iter().collect()).collect()
+}
+
+/// The last `height` rows.
+fn tail<T>(mut rows: Vec<T>, height: u16) -> Vec<T> {
+    let keep = usize::from(height);
+    if rows.len() > keep {
+        rows.drain(..rows.len() - keep);
+    }
+    rows
+}
+
+/// Draws one styled row per line of `area`, from its top.
+fn draw_rows(f: &mut Frame, rows: Vec<(String, Style)>, area: Rect) {
+    for (i, (text, style)) in rows.into_iter().enumerate() {
+        let r = Rect::new(area.x, area.y + i as u16, area.width, 1);
+        f.render_widget(Paragraph::new(text).style(style), r);
+    }
+}
+
+fn chat_style(line: &ChatLine) -> Style {
+    match line {
+        ChatLine::User(_) => Style::new().add_modifier(Modifier::BOLD),
+        ChatLine::Assistant(_) => Style::new(),
+        ChatLine::ToolCall { .. } => Style::new().add_modifier(Modifier::DIM),
+        ChatLine::ToolResult { ok: true } => Style::new().fg(Color::Green),
+        ChatLine::ToolResult { ok: false } | ChatLine::Error(_) => Style::new().fg(Color::Red),
+        ChatLine::Pending { .. } => Style::new().fg(AMBER),
+    }
+}
+
+/// An agent pane: the transcript's last rows, the confirmation bar while a call waits, and the
+/// input line at the bottom.
+fn draw_agent(f: &mut Frame, pane: &AgentPane, area: Rect, focused: bool) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let transcript = pane.transcript();
+    let width = usize::from(area.width);
+    let input_row = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
+    let mut reserved = 1;
+    if let Some((tool, args)) = &transcript.pending
+        && area.height >= 2
+    {
+        reserved = 2;
+        let bar = Rect::new(area.x, area.y + area.height - 2, area.width, 1);
+        let style = Style::new()
+            .fg(Color::Black)
+            .bg(AMBER)
+            .add_modifier(Modifier::BOLD);
+        let text: String = pending_bar(tool, args).chars().take(width).collect();
+        f.render_widget(Paragraph::new(text).style(style), bar);
+    }
+    let rows: Vec<(String, Style)> = transcript
+        .lines
+        .iter()
+        .flat_map(|line| {
+            let style = chat_style(line);
+            line_text(line)
+                .lines()
+                .flat_map(|l| wrap(l, area.width))
+                .map(|r| (r, style))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let height = area.height - reserved;
+    draw_rows(f, tail(rows, height), area);
+    // The input line keeps its end in view.
+    let prompt = if transcript.busy { "… " } else { "> " };
+    let mut shown: Vec<char> = format!("{prompt}{}", pane.input()).chars().collect();
+    if shown.len() >= width {
+        shown.drain(..shown.len() + 1 - width);
+    }
+    let cursor = shown.len() as u16;
+    f.render_widget(
+        Paragraph::new(shown.into_iter().collect::<String>()),
+        input_row,
+    );
+    if focused && cursor < area.width {
+        f.set_cursor_position(Position::new(input_row.x + cursor, input_row.y));
     }
 }
 
@@ -259,8 +374,60 @@ mod tests {
             id,
             title: "claude".into(),
             state,
-            screen: p.screen(),
+            body: Body::Screen(p.screen()),
         }
+    }
+
+    #[test]
+    fn agent_pane_draws_transcript_and_pending_bar() {
+        use serde_json::json;
+        let mut f = crate::agent_pane::tests::fake();
+        for c in "write it".chars() {
+            f.pane
+                .key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        f.pane
+            .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        f.event(json!({"type": "status"}));
+        f.event(json!({"type": "token", "content": "On it."}));
+        f.event(json!({"type": "tool_call", "id": "1", "name": "read_file",
+                       "arguments": {"path": "a.txt"}}));
+        f.event(json!({"type": "tool_result", "id": "1", "ok": true}));
+        f.event(json!({"type": "done", "answer": "On it.",
+                       "pendiente": {"tool": "write_file", "argumentos": {"path": "a.txt"}}}));
+        let views = [PaneView {
+            id: 1,
+            title: "orrery-coder".into(),
+            state: f.pane.state(),
+            body: Body::Agent(&f.pane),
+        }];
+        let buf = render(&app(&[1]), &views);
+        let all = (0..14).map(|y| row(&buf, y)).collect::<Vec<_>>().join("\n");
+        assert!(row(&buf, 1).contains("orrery-coder · ◆ needs you"), "{all}");
+        assert!(all.contains("> write it"), "{all}");
+        assert!(all.contains("On it."), "{all}");
+        assert!(all.contains(r#"→ read_file({"path":"a.txt"})"#), "{all}");
+        assert!(all.contains("✓ ok"), "{all}");
+        // The bar sits right above the input line, at the bottom of the pane.
+        assert!(
+            row(&buf, 10).contains(r#"confirm write_file({"path":"a.txt"})?  y / n"#),
+            "{all}"
+        );
+        assert_eq!(buf[(5, 10)].bg, AMBER);
+        assert!(row(&buf, 11).starts_with("│> "), "{all}");
+        assert!(!all.contains("tok"), "the connections never show: {all}");
+    }
+
+    #[test]
+    fn text_body_is_drawn() {
+        let views = [PaneView {
+            id: 1,
+            title: "orrery-coder".into(),
+            state: PaneState::Running,
+            body: Body::Text("starting Astromesh…"),
+        }];
+        let buf = render(&app(&[1]), &views);
+        assert!(row(&buf, 2).contains("starting Astromesh…"));
     }
 
     #[test]
@@ -307,7 +474,10 @@ mod tests {
         assert!(row(&buf, 13).contains("LEADER"));
         a.mode = Mode::PickKind;
         let buf = render(&a, &[view(&p, 1, PaneState::Running)]);
-        assert!(row(&buf, 13).contains("NEW: 1 claude 2 codex 3 shell"));
+        assert!(row(&buf, 13).contains("NEW: 1 claude 2 codex 3 shell 4 agent"));
+        a.mode = Mode::PickAgent;
+        let buf = render(&a, &[view(&p, 1, PaneState::Running)]);
+        assert!(row(&buf, 13).contains("AGENT: 1 coder 2 reviewer 3 supervisor"));
     }
 
     #[test]

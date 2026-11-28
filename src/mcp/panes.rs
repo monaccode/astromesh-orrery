@@ -95,8 +95,8 @@ pub trait PaneHost {
     fn screen_text(&self, id: PaneId) -> Option<String>;
     /// Writes bytes to a live pane as typed.
     fn write(&mut self, id: PaneId, bytes: &[u8]) -> Result<(), String>;
-    /// Starts a new pane of `kind` and returns its id.
-    fn spawn(&mut self, kind: PaneKind) -> Result<PaneId, String>;
+    /// Starts a new pane of `kind` (chatting with `agent`, for kind agent) and returns its id.
+    fn spawn(&mut self, kind: PaneKind, agent: Option<String>) -> Result<PaneId, String>;
 
     fn pane(&self, id: PaneId) -> Option<PaneInfo> {
         self.panes().into_iter().find(|p| p.id == id)
@@ -209,12 +209,7 @@ fn answer(host: &mut dyn PaneHost, op: PaneOp) -> Result<Value, String> {
             host.write(id, &bytes)?;
             Ok(json!({ "sent": bytes.len() }))
         }
-        PaneOp::Spawn { kind, agent } => {
-            if agent.is_some() {
-                return Err(AGENT_UNAVAILABLE.into());
-            }
-            Ok(json!({ "id": host.spawn(kind)? }))
-        }
+        PaneOp::Spawn { kind, agent } => Ok(json!({ "id": host.spawn(kind, agent)? })),
         PaneOp::Wait { .. } => Err("internal: waits are parked, not answered".into()),
     }
 }
@@ -263,7 +258,6 @@ impl PendingWait {
     }
 }
 
-const AGENT_UNAVAILABLE: &str = "agent panes are not available yet";
 const LOOP_GONE: &str = "Orrery is not running; pane tools are unavailable";
 
 fn no_pane(id: PaneId) -> String {
@@ -284,6 +278,7 @@ fn kind_name(kind: &PaneKind) -> &'static str {
         PaneKind::Codex => "codex",
         PaneKind::Shell => "shell",
         PaneKind::Command => "command",
+        PaneKind::Agent => "agent",
     }
 }
 
@@ -331,7 +326,7 @@ pub fn catalog() -> Vec<ToolInfo> {
         ToolInfo {
             name: "spawn_pane",
             description: "Open a new pane at the end of the active tab and return {id}. `kind` \
-                          is claude, codex or shell.",
+                          is claude, codex, shell or agent; kind agent needs `agent`, the name                           of an Astromesh agent registered by Orrery (e.g. orrery-reviewer).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -437,17 +432,20 @@ fn parse_op(name: &str, args: &JsonObject) -> Result<PaneOp, String> {
                 "claude" => PaneKind::Claude,
                 "codex" => PaneKind::Codex,
                 "shell" => PaneKind::Shell,
-                "agent" => return Err(AGENT_UNAVAILABLE.into()),
+                "agent" => PaneKind::Agent,
                 other => {
                     return Err(format!(
-                        "unknown kind {other:?}; use claude, codex or shell"
+                        "unknown kind {other:?}; use claude, codex, shell or agent"
                     ));
                 }
             };
-            if opt_str(args, "agent")?.is_some() {
-                return Err("`agent` goes with kind agent only".into());
+            let agent = opt_str(args, "agent")?.map(str::to_string);
+            match (&kind, &agent) {
+                (PaneKind::Agent, None) => return Err("kind agent needs `agent`".into()),
+                (PaneKind::Agent, Some(_)) | (_, None) => {}
+                (_, Some(_)) => return Err("`agent` goes with kind agent only".into()),
             }
-            PaneOp::Spawn { kind, agent: None }
+            PaneOp::Spawn { kind, agent }
         }
         "wait_pane" => PaneOp::Wait {
             id: req_id(args)?,
@@ -557,7 +555,12 @@ mod tests {
             Ok(())
         }
 
-        fn spawn(&mut self, kind: PaneKind) -> Result<PaneId, String> {
+        fn spawn(&mut self, kind: PaneKind, agent: Option<String>) -> Result<PaneId, String> {
+            if let Some(agent) = agent
+                && agent != "orrery-reviewer"
+            {
+                return Err(format!("unknown agent {agent}"));
+            }
             let id = self.add("", PaneState::Running);
             self.panes.get_mut(&id).unwrap().kind = kind;
             Ok(id)
@@ -820,20 +823,24 @@ mod tests {
     }
 
     #[test]
-    fn spawn_rejects_agent_and_unknown_kinds() {
+    fn spawn_checks_agent_and_rejects_unknown_kinds() {
         let fake = FakeLoop::start(FakeHost::default());
-        let err = call(
-            &fake.bridge(),
-            "spawn_pane",
-            &args(json!({"kind": "agent", "agent": "reviewer"})),
-        )
-        .unwrap_err();
-        assert_eq!(err, "agent panes are not available yet");
+        let spawn = |a: Value| call(&fake.bridge(), "spawn_pane", &args(a));
+        // The host decides which agent names exist.
+        let err = spawn(json!({"kind": "agent", "agent": "reviewer"})).unwrap_err();
+        assert_eq!(err, "unknown agent reviewer");
+        let err = spawn(json!({"kind": "agent"})).unwrap_err();
+        assert_eq!(err, "kind agent needs `agent`");
+        let err = spawn(json!({"kind": "shell", "agent": "orrery-reviewer"})).unwrap_err();
+        assert_eq!(err, "`agent` goes with kind agent only");
         for kind in ["command", "vim"] {
-            let err = call(&fake.bridge(), "spawn_pane", &args(json!({"kind": kind}))).unwrap_err();
-            assert!(err.contains("claude, codex or shell"), "{err}");
+            let err = spawn(json!({"kind": kind})).unwrap_err();
+            assert!(err.contains("claude, codex, shell or agent"), "{err}");
         }
         assert!(fake.with(|h| h.panes.is_empty()));
+        let v = spawn(json!({"kind": "agent", "agent": "orrery-reviewer"})).unwrap();
+        assert_eq!(v, r#"{"id":1}"#);
+        assert!(fake.with(|h| h.panes[&1].kind == PaneKind::Agent));
     }
 
     #[test]

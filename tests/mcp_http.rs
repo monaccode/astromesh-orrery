@@ -160,7 +160,7 @@ impl PaneHost for EmptyHost {
     fn write(&mut self, _id: u64, _bytes: &[u8]) -> Result<(), String> {
         Err("no panes".into())
     }
-    fn spawn(&mut self, _kind: PaneKind) -> Result<u64, String> {
+    fn spawn(&mut self, _kind: PaneKind, _agent: Option<String>) -> Result<u64, String> {
         Err("no panes".into())
     }
 }

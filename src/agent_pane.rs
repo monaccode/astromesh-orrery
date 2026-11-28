@@ -1,0 +1,705 @@
+//! Agent panes: a chat with an Astromesh agent over the runtime's WebSocket
+//! (`/v1/ws/agent/{name}`), with a bar that asks the human to confirm a gated tool call.
+//!
+//! Each pane owns a thread holding a blocking `tungstenite` client. The thread forwards what the
+//! runtime sends into the pane's inbox and pings the event loop with [`PaneEvent::Output`]; the
+//! loop drains the inbox with [`AgentPane::poll`] every tick. The `connections` bundle (the MCP
+//! server's address and token) rides in every message and is never shown or stored.
+
+use std::io::ErrorKind;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use serde_json::{Value, json};
+use tungstenite::{Message, WebSocket};
+
+use crate::detect::PaneState;
+use crate::mcp::McpServer;
+use crate::pane::{PaneEvent, PaneId};
+use crate::runtime::Runtime;
+
+/// How long the socket thread blocks on a read before looking for messages to send.
+const READ_SLICE: Duration = Duration::from_millis(50);
+/// How long connecting and the WebSocket handshake may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One entry of the transcript.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Line {
+    User(String),
+    Assistant(String),
+    ToolCall { name: String, args: String },
+    ToolResult { ok: bool },
+    Pending { tool: String, args: String },
+    Error(String),
+}
+
+/// What the chat shows, built from the runtime's events.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Transcript {
+    pub lines: Vec<Line>,
+    /// A run is in flight.
+    pub busy: bool,
+    /// The gated call waiting for a human "si": `(tool, arguments as JSON)`.
+    pub pending: Option<(String, String)>,
+}
+
+impl Transcript {
+    /// Applies one runtime event (`status`, `token`, `tool_call`, `tool_result`, `done`,
+    /// `error`); anything else is ignored.
+    pub fn apply(&mut self, event: &Value) {
+        let text = |key: &str| event[key].as_str().unwrap_or_default().to_string();
+        match event["type"].as_str() {
+            Some("status") => self.busy = true,
+            Some("token") => {
+                let content = text("content");
+                match self.lines.last_mut() {
+                    Some(Line::Assistant(line)) => line.push_str(&content),
+                    _ => self.lines.push(Line::Assistant(content)),
+                }
+            }
+            Some("tool_call") => self.lines.push(Line::ToolCall {
+                name: text("name"),
+                args: compact(&event["arguments"]),
+            }),
+            Some("tool_result") => self.lines.push(Line::ToolResult {
+                ok: event["ok"].as_bool().unwrap_or(false),
+            }),
+            Some("done") => {
+                self.busy = false;
+                let answer = text("answer");
+                if !answer.is_empty() && !self.answered_this_turn() {
+                    self.lines.push(Line::Assistant(answer));
+                }
+                self.pending = match &event["pendiente"] {
+                    Value::Object(p) => {
+                        let tool = p.get("tool").and_then(Value::as_str).unwrap_or_default();
+                        let args = compact(p.get("argumentos").unwrap_or(&Value::Null));
+                        self.lines.push(Line::Pending {
+                            tool: tool.to_string(),
+                            args: args.clone(),
+                        });
+                        Some((tool.to_string(), args))
+                    }
+                    _ => None,
+                };
+            }
+            Some("error") => {
+                self.busy = false;
+                self.lines.push(Line::Error(text("message")));
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether tokens already streamed an answer since the last user message.
+    fn answered_this_turn(&self) -> bool {
+        self.lines
+            .iter()
+            .rev()
+            .take_while(|l| !matches!(l, Line::User(_)))
+            .any(|l| matches!(l, Line::Assistant(_)))
+    }
+}
+
+/// A JSON value on one line; a missing one is empty.
+fn compact(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// A transcript line as plain text, as `read_pane` and the screen show it.
+pub fn line_text(line: &Line) -> String {
+    match line {
+        Line::User(t) => format!("> {t}"),
+        Line::Assistant(t) => t.clone(),
+        Line::ToolCall { name, args } => format!("→ {name}({args})"),
+        Line::ToolResult { ok: true } => "  ✓ ok".into(),
+        Line::ToolResult { ok: false } => "  ✗ failed".into(),
+        Line::Pending { tool, args } => format!("◆ waiting for you: {tool}({args})"),
+        Line::Error(t) => format!("error: {t}"),
+    }
+}
+
+/// The confirmation bar shown while a call waits for the human.
+pub fn pending_bar(tool: &str, args: &str) -> String {
+    format!("confirm {tool}({args})?  y / n")
+}
+
+/// What reaches the pane from its socket thread.
+pub(crate) enum Inbound {
+    Event(Value),
+    /// The socket is gone (or never opened); the text says why.
+    Closed(String),
+}
+
+/// Who wrote a message: `humano` can confirm a gated call, `agente` cannot.
+#[derive(Clone, Copy)]
+enum Origin {
+    Human,
+    Agent,
+}
+
+pub struct AgentPane {
+    pub id: PaneId,
+    pub agent: String,
+    transcript: Transcript,
+    input: String,
+    connections: Value,
+    outbox: Sender<String>,
+    inbox: Receiver<Inbound>,
+    /// A run finished (or failed) since the pane opened: with nothing in flight, it waits for you.
+    answered: bool,
+    closed: bool,
+    last_activity: Instant,
+}
+
+impl AgentPane {
+    /// Opens a chat with `agent` on `runtime` as session `session_id`. Connecting happens on the
+    /// pane's thread, so this never blocks; a failure shows up in the transcript.
+    pub fn open(
+        id: PaneId,
+        agent: &str,
+        runtime: &Runtime,
+        mcp: &McpServer,
+        session_id: String,
+        events: Sender<PaneEvent>,
+    ) -> Result<AgentPane> {
+        let url = ws_url(&runtime.base_url, agent, &session_id)?;
+        let (outbox, outgoing) = mpsc::channel();
+        let (inbound, inbox) = mpsc::channel();
+        thread::Builder::new()
+            .name(format!("pane-{id}-agent"))
+            .spawn(move || socket_thread(id, &url, &outgoing, &inbound, &events))
+            .context("starting the agent pane thread")?;
+        Ok(AgentPane::with_channels(
+            id,
+            agent,
+            runtime.connections(mcp),
+            outbox,
+            inbox,
+        ))
+    }
+
+    fn with_channels(
+        id: PaneId,
+        agent: &str,
+        connections: Value,
+        outbox: Sender<String>,
+        inbox: Receiver<Inbound>,
+    ) -> AgentPane {
+        AgentPane {
+            id,
+            agent: agent.to_string(),
+            transcript: Transcript::default(),
+            input: String::new(),
+            connections,
+            outbox,
+            inbox,
+            answered: false,
+            closed: false,
+            last_activity: Instant::now(),
+        }
+    }
+
+    /// Takes what the socket delivered since the last call. Returns whether anything changed.
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        loop {
+            match self.inbox.try_recv() {
+                Ok(Inbound::Event(event)) => {
+                    let kind = event["type"].as_str();
+                    if matches!(kind, Some("done" | "error")) {
+                        self.answered = true;
+                    }
+                    self.transcript.apply(&event);
+                }
+                Ok(Inbound::Closed(why)) => self.close(why),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    if self.closed {
+                        break;
+                    }
+                    self.close("the connection thread ended".into());
+                }
+            }
+            changed = true;
+            self.last_activity = Instant::now();
+        }
+        changed
+    }
+
+    fn close(&mut self, why: String) {
+        if !self.closed {
+            self.closed = true;
+            self.transcript.busy = false;
+            self.transcript.pending = None;
+            self.transcript.lines.push(Line::Error(why));
+        }
+    }
+
+    /// A key typed by the person. Enter sends the input line; with a call waiting and nothing
+    /// typed yet, `y` confirms it ("si") and `n` declines it ("no").
+    pub fn key(&mut self, key: KeyEvent) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Char(c @ ('y' | 'Y' | 'n' | 'N'))
+                if plain && self.input.is_empty() && self.transcript.pending.is_some() =>
+            {
+                let answer = if c.eq_ignore_ascii_case(&'y') {
+                    "si"
+                } else {
+                    "no"
+                };
+                let _ = self.send(answer, Origin::Human);
+            }
+            KeyCode::Char(c) if plain => self.input.push(c),
+            KeyCode::Backspace => {
+                self.input.pop();
+            }
+            KeyCode::Esc => self.input.clear(),
+            KeyCode::Enter => {
+                let text = self.input.trim().to_string();
+                if !text.is_empty() && self.send(&text, Origin::Human).is_ok() {
+                    self.input.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Text typed into the pane by another agent (`send_to_pane`): sent as one message from an
+    /// agent, so it can never confirm a gated call.
+    pub fn type_from_agent(&mut self, text: &str) -> std::result::Result<(), String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("nothing to send".into());
+        }
+        self.send(text, Origin::Agent)
+    }
+
+    fn send(&mut self, text: &str, origin: Origin) -> std::result::Result<(), String> {
+        if self.closed {
+            return Err(format!("agent pane {} is disconnected", self.id));
+        }
+        if self.transcript.busy {
+            return Err(format!("agent pane {} is busy with a run", self.id));
+        }
+        let origen = match origin {
+            Origin::Human => "humano",
+            Origin::Agent => "agente",
+        };
+        let message = json!({
+            "query": text,
+            "origen": origen,
+            "connections": self.connections,
+        });
+        self.outbox
+            .send(message.to_string())
+            .map_err(|_| format!("agent pane {} is disconnected", self.id))?;
+        self.transcript.lines.push(Line::User(match origin {
+            Origin::Human => text.to_string(),
+            Origin::Agent => format!("[from an agent] {text}"),
+        }));
+        // The runtime drops a waiting call on any message but a human "si".
+        self.transcript.pending = None;
+        self.transcript.busy = true;
+        self.last_activity = Instant::now();
+        Ok(())
+    }
+
+    /// Busy → running; a call waiting, or idle after an answer → needs you.
+    pub fn state(&self) -> PaneState {
+        if self.closed {
+            PaneState::Exited(None)
+        } else if self.transcript.busy {
+            PaneState::Running
+        } else if self.transcript.pending.is_some() || self.answered {
+            PaneState::NeedsYou
+        } else {
+            PaneState::Running
+        }
+    }
+
+    /// The transcript as plain text, for `read_pane`.
+    pub fn screen_text(&self) -> String {
+        let mut out: Vec<String> = self.transcript.lines.iter().map(line_text).collect();
+        if let Some((tool, args)) = &self.transcript.pending {
+            out.push(pending_bar(tool, args));
+        }
+        out.join("\n")
+    }
+
+    pub fn transcript(&self) -> &Transcript {
+        &self.transcript
+    }
+
+    /// What the person is typing.
+    pub fn input(&self) -> &str {
+        &self.input
+    }
+
+    /// When the pane last sent or received something.
+    pub fn last_activity(&self) -> Instant {
+        self.last_activity
+    }
+}
+
+/// `ws://<host>/v1/ws/agent/<agent>?session_id=<id>` from the runtime's `http://<host>`.
+fn ws_url(base_url: &str, agent: &str, session_id: &str) -> Result<String> {
+    let rest = base_url
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow!("agent panes need an http:// runtime, not {base_url}"))?;
+    let safe = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    if !safe(agent) || !safe(session_id) {
+        bail!("invalid agent or session name");
+    }
+    let host = rest.trim_end_matches('/');
+    Ok(format!(
+        "ws://{host}/v1/ws/agent/{agent}?session_id={session_id}"
+    ))
+}
+
+fn connect(url: &str) -> Result<WebSocket<TcpStream>> {
+    let authority = url
+        .strip_prefix("ws://")
+        .and_then(|r| r.split('/').next())
+        .ok_or_else(|| anyhow!("bad WebSocket url"))?;
+    let authority = if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:80")
+    };
+    let addr = authority
+        .to_socket_addrs()
+        .with_context(|| format!("resolving {authority}"))?
+        .next()
+        .ok_or_else(|| anyhow!("{authority} has no address"))?;
+    let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+        .with_context(|| format!("connecting to {authority}"))?;
+    stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+    let (ws, _) = tungstenite::client(url, stream).map_err(|e| anyhow!("{e}"))?;
+    ws.get_ref().set_read_timeout(Some(READ_SLICE))?;
+    Ok(ws)
+}
+
+/// Connects, then alternates between sending what the pane queued and reading for a moment.
+fn socket_thread(
+    id: PaneId,
+    url: &str,
+    outgoing: &Receiver<String>,
+    inbound: &Sender<Inbound>,
+    events: &Sender<PaneEvent>,
+) {
+    let notify = |msg: Inbound| {
+        let _ = inbound.send(msg);
+        let _ = events.send(PaneEvent::Output(id));
+    };
+    let mut ws = match connect(url) {
+        Ok(ws) => ws,
+        Err(e) => {
+            // The url holds no secret; the connections bundle travels only in messages.
+            notify(Inbound::Closed(format!("could not reach the agent: {e:#}")));
+            return;
+        }
+    };
+    loop {
+        loop {
+            match outgoing.try_recv() {
+                Ok(text) => {
+                    if let Err(e) = ws.send(Message::text(text)) {
+                        notify(Inbound::Closed(format!("the connection failed: {e}")));
+                        return;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                // The pane was closed.
+                Err(TryRecvError::Disconnected) => {
+                    let _ = ws.close(None);
+                    let _ = ws.flush();
+                    return;
+                }
+            }
+        }
+        match ws.read() {
+            Ok(Message::Text(text)) => match serde_json::from_str::<Value>(text.as_str()) {
+                Ok(event) => notify(Inbound::Event(event)),
+                Err(_) => notify(Inbound::Event(
+                    json!({"type": "error", "message": "the runtime sent a frame that is not JSON"}),
+                )),
+            },
+            Ok(Message::Close(_)) => {
+                notify(Inbound::Closed("the runtime closed the connection".into()));
+                return;
+            }
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(e) => {
+                notify(Inbound::Closed(format!("the connection failed: {e}")));
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    fn apply_all(events: &[Value]) -> Transcript {
+        let mut t = Transcript::default();
+        for e in events {
+            t.apply(e);
+        }
+        t
+    }
+
+    fn key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    fn enter() -> KeyEvent {
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+    }
+
+    /// A pane whose socket is a pair of channels the test holds.
+    pub(crate) struct Fake {
+        pub pane: AgentPane,
+        pub sent: Receiver<String>,
+        pub events: Sender<Inbound>,
+    }
+
+    pub(crate) fn fake() -> Fake {
+        let (outbox, sent) = mpsc::channel();
+        let (events, inbox) = mpsc::channel();
+        let conns = json!({"orrery": {"base_url": "http://127.0.0.1:1", "credential": "tok"}});
+        Fake {
+            pane: AgentPane::with_channels(7, "orrery-coder", conns, outbox, inbox),
+            sent,
+            events,
+        }
+    }
+
+    impl Fake {
+        pub(crate) fn event(&mut self, event: Value) {
+            self.events.send(Inbound::Event(event)).unwrap();
+            self.pane.poll();
+        }
+
+        fn sent_json(&self) -> Value {
+            serde_json::from_str(&self.sent.try_recv().expect("a message was sent")).unwrap()
+        }
+    }
+
+    fn done_pending() -> Value {
+        json!({"type": "done", "answer": "I need to write a.txt", "session_id": "s",
+               "pendiente": {"tool": "write_file", "argumentos": {"path": "a.txt"}}})
+    }
+
+    #[test]
+    fn tokens_join_into_one_assistant_line() {
+        let t = apply_all(&[
+            json!({"type": "status", "status": "processing"}),
+            json!({"type": "token", "content": "Hel"}),
+            json!({"type": "token", "content": "lo"}),
+        ]);
+        assert_eq!(t.lines, vec![Line::Assistant("Hello".into())]);
+        assert!(t.busy);
+        // `done` does not repeat an answer the tokens already showed.
+        let mut t = t;
+        t.apply(&json!({"type": "done", "answer": "Hello", "pendiente": null}));
+        assert_eq!(t.lines, vec![Line::Assistant("Hello".into())]);
+        assert!(!t.busy);
+    }
+
+    #[test]
+    fn tool_call_and_result_lines() {
+        let t = apply_all(&[
+            json!({"type": "token", "content": "let me look"}),
+            json!({"type": "tool_call", "id": "c1", "name": "read_file",
+                   "arguments": {"path": "src/main.rs"}}),
+            json!({"type": "tool_result", "id": "c1", "ok": true}),
+            json!({"type": "tool_result", "id": "c2", "ok": false}),
+            json!({"type": "token", "content": "done"}),
+        ]);
+        assert_eq!(
+            t.lines,
+            vec![
+                Line::Assistant("let me look".into()),
+                Line::ToolCall {
+                    name: "read_file".into(),
+                    args: r#"{"path":"src/main.rs"}"#.into()
+                },
+                Line::ToolResult { ok: true },
+                Line::ToolResult { ok: false },
+                Line::Assistant("done".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn done_with_pendiente_sets_pending() {
+        let t = apply_all(&[json!({"type": "status"}), done_pending()]);
+        let args = r#"{"path":"a.txt"}"#.to_string();
+        assert_eq!(t.pending, Some(("write_file".into(), args.clone())));
+        assert!(!t.busy);
+        assert_eq!(
+            t.lines,
+            vec![
+                Line::Assistant("I need to write a.txt".into()),
+                Line::Pending {
+                    tool: "write_file".into(),
+                    args
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn done_without_pendiente_clears_it() {
+        let mut t = apply_all(&[done_pending()]);
+        // The human confirmed; the next run answers.
+        t.lines.push(Line::User("si".into()));
+        t.apply(&json!({"type": "done", "answer": "written", "pendiente": null}));
+        assert_eq!(t.pending, None);
+        assert_eq!(t.lines.last(), Some(&Line::Assistant("written".into())));
+    }
+
+    #[test]
+    fn error_line_and_not_busy() {
+        let t = apply_all(&[
+            json!({"type": "status"}),
+            json!({"type": "error", "message": "model unavailable"}),
+        ]);
+        assert!(!t.busy);
+        assert_eq!(t.lines, vec![Line::Error("model unavailable".into())]);
+    }
+
+    #[test]
+    fn enter_sends_query_with_connections() {
+        let mut f = fake();
+        for c in "hola".chars() {
+            f.pane.key(key(c));
+        }
+        assert_eq!(f.pane.input(), "hola");
+        assert!(f.sent.try_recv().is_err(), "nothing is sent before Enter");
+        f.pane.key(enter());
+        let sent = f.sent_json();
+        assert_eq!(
+            sent,
+            json!({"query": "hola", "origen": "humano",
+                   "connections": {"orrery": {"base_url": "http://127.0.0.1:1", "credential": "tok"}}})
+        );
+        assert_eq!(f.pane.input(), "");
+        assert_eq!(f.pane.state(), PaneState::Running);
+        // The transcript shows the message, never the connections.
+        assert_eq!(f.pane.screen_text(), "> hola");
+        assert!(!f.pane.screen_text().contains("tok"));
+        // While the run is in flight, Enter keeps the line.
+        for c in "more".chars() {
+            f.pane.key(key(c));
+        }
+        f.pane.key(enter());
+        assert!(f.sent.try_recv().is_err());
+        assert_eq!(f.pane.input(), "more");
+    }
+
+    #[test]
+    fn y_with_pending_sends_si_n_sends_no() {
+        let mut f = fake();
+        f.event(done_pending());
+        assert_eq!(f.pane.state(), PaneState::NeedsYou);
+        assert!(
+            f.pane
+                .screen_text()
+                .ends_with(r#"confirm write_file({"path":"a.txt"})?  y / n"#)
+        );
+        f.pane.key(key('y'));
+        let sent = f.sent_json();
+        assert_eq!(
+            (sent["query"].as_str(), sent["origen"].as_str()),
+            (Some("si"), Some("humano"))
+        );
+        assert_eq!(f.pane.transcript().pending, None);
+        assert_eq!(f.pane.input(), "");
+
+        f.event(done_pending());
+        f.pane.key(key('n'));
+        assert_eq!(f.sent_json()["query"], "no");
+        assert_eq!(f.pane.transcript().pending, None);
+    }
+
+    #[test]
+    fn y_without_pending_is_typed() {
+        let mut f = fake();
+        f.pane.key(key('y'));
+        f.pane.key(key('n'));
+        assert_eq!(f.pane.input(), "yn");
+        assert!(f.sent.try_recv().is_err());
+        // With a call waiting but a line already started, y and n are text too.
+        f.pane.input.clear();
+        f.event(done_pending());
+        f.pane.key(key('o'));
+        f.pane.key(key('y'));
+        assert_eq!(f.pane.input(), "oy");
+        assert!(f.sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn agent_typed_text_is_sent_as_agente_and_cannot_confirm() {
+        let mut f = fake();
+        f.event(done_pending());
+        f.pane.type_from_agent("si\r").unwrap();
+        let sent = f.sent_json();
+        assert_eq!(
+            (sent["query"].as_str(), sent["origen"].as_str()),
+            (Some("si"), Some("agente"))
+        );
+        assert_eq!(f.pane.transcript().pending, None);
+        assert!(
+            f.pane
+                .type_from_agent("again")
+                .unwrap_err()
+                .contains("busy")
+        );
+    }
+
+    #[test]
+    fn state_follows_the_run_and_closing() {
+        let mut f = fake();
+        assert_eq!(f.pane.state(), PaneState::Running);
+        f.event(json!({"type": "status"}));
+        assert_eq!(f.pane.state(), PaneState::Running);
+        f.event(json!({"type": "done", "answer": "hi", "pendiente": null}));
+        assert_eq!(f.pane.state(), PaneState::NeedsYou);
+        f.events.send(Inbound::Closed("gone".into())).unwrap();
+        f.pane.poll();
+        assert_eq!(f.pane.state(), PaneState::Exited(None));
+        assert!(f.pane.screen_text().ends_with("error: gone"));
+    }
+
+    #[test]
+    fn ws_url_is_built_from_the_runtime_url() {
+        assert_eq!(
+            ws_url("http://127.0.0.1:8000/", "orrery-coder", "orrery-1-2").unwrap(),
+            "ws://127.0.0.1:8000/v1/ws/agent/orrery-coder?session_id=orrery-1-2"
+        );
+        assert!(ws_url("https://x", "a", "b").is_err());
+        assert!(ws_url("http://x", "a/../b", "b").is_err());
+    }
+}

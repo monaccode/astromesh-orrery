@@ -490,6 +490,11 @@ impl ProcessTree {
     }
 }
 
+// SAFETY: the job handle is a kernel handle owned by `self` alone; Win32 lets any thread use
+// or close it. Needed so the Astromesh runtime can be started off the UI thread.
+#[cfg(windows)]
+unsafe impl Send for ProcessTree {}
+
 #[cfg(windows)]
 impl Drop for ProcessTree {
     fn drop(&mut self) {

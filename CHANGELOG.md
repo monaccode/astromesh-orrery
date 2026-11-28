@@ -18,8 +18,8 @@
 - Tools de paneles por MCP (`orrery::mcp::panes`): `list_panes` (`[{id, kind, label, state}]`),
   `read_pane` (últimas N líneas de la pantalla visible, 60 por defecto), `send_to_pane` (texto
   tecleado, cada salto de línea es Enter; error si el panel no existe o ya salió), `spawn_pane`
-  (claude, codex o shell al final de la pestaña activa, sin mover el foco del usuario; los paneles
-  de agente todavía no están disponibles) y `wait_pane` (`regex`, `idle_ms`, `exit` o `waiting`;
+  (claude, codex, shell o `agent` con el nombre de un agente registrado, al final de la pestaña
+  activa, sin mover el foco del usuario) y `wait_pane` (`regex`, `idle_ms`, `exit` o `waiting`;
   devuelve `{matched, timed_out, state}`, timeout de 120 s por defecto y 10 min como máximo).
   `send_to_pane` y `spawn_pane` son de escritura. `McpServer::start(root, panes)` las lista y sirve
   solo con un `PaneBridge`; el loop las contesta en cada tick sin bloquearse: las esperas quedan
@@ -43,6 +43,20 @@
   config. `register_agents` hace POST (PUT si hay 409) y deploy de cada uno, y reporta el rechazo
   del runtime. `Runtime::connections` arma el bundle por corrida (`orrery` → `base_url` del
   servidor MCP + token), que nunca se guarda en los manifiestos.
+- Paneles de agentes Astromesh (`orrery::agent_pane`, `kind = "agent"` + `agent` en
+  `session.toml`): un chat sobre `ws://<runtime>/v1/ws/agent/{nombre}?session_id=orrery-<id>-<unix>`
+  con un cliente `tungstenite` bloqueante en un hilo por panel. Tecla líder `n 4` y luego `1`
+  coder, `2` reviewer, `3` supervisor. Cada mensaje lleva `origen: "humano"` y el bundle
+  `connections`, que no se muestra, no se loguea ni se guarda. La transcripción junta los tokens en
+  una línea, muestra tool calls y resultados, y con `done.pendiente` aparece la barra
+  `confirm <tool>(<args>)?  y / n`: `y` manda "si" y `n` manda "no". Ocupado → running; con una
+  confirmación pendiente o en reposo tras una respuesta → needs you. `read_pane` devuelve la
+  transcripción en texto; `send_to_pane` a un panel de agente manda un mensaje con
+  `origen: "agente"`, que nunca confirma una llamada pendiente. El servidor MCP (con las tools de
+  paneles) y el runtime arrancan recién con el primer panel de agente, nuevo o restaurado, en un
+  hilo aparte: el panel muestra "starting Astromesh…" y, si falla, el error (con la cola del log);
+  el resto de Orrery sigue andando y el próximo panel de agente reintenta. Al salir se cierran los
+  chats y después se detienen el servidor MCP y el runtime.
 
 ## [0.0.1] - 2026-11-27
 

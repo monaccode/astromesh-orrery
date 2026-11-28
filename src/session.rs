@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::AstromeshConfig;
@@ -21,6 +21,8 @@ pub enum PaneKind {
     Codex,
     Shell,
     Command,
+    /// A chat with an Astromesh agent (`agent` names it); no process of its own.
+    Agent,
 }
 
 /// One pane of a tab.
@@ -35,6 +37,9 @@ pub struct PaneSpec {
     pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub label: Option<String>,
+    /// The Astromesh agent of a `kind = "agent"` pane.
+    #[serde(default)]
+    pub agent: Option<String>,
 }
 
 /// How a tab lays out its panes. `Vertical` is side by side.
@@ -90,6 +95,7 @@ impl Session {
                     args: vec![],
                     cwd: None,
                     label: None,
+                    agent: None,
                 }],
             }],
             astromesh: AstromeshConfig::default(),
@@ -213,6 +219,7 @@ fn launch_in(spec: &PaneSpec, project: &Path, path: &OsStr) -> Result<Launch> {
         PaneKind::Claude => resolve_command_in("claude", path, &cwd)?,
         PaneKind::Codex => resolve_command_in("codex", path, &cwd)?,
         PaneKind::Shell => shell_program(path, &cwd)?,
+        PaneKind::Agent => bail!("an agent pane does not run a process"),
         PaneKind::Command => {
             let name = spec
                 .command
@@ -248,6 +255,7 @@ mod tests {
                     args: vec!["--resume".into()],
                     cwd: Some(PathBuf::from("sub")),
                     label: Some("lead".into()),
+                    agent: None,
                 },
                 PaneSpec {
                     kind: PaneKind::Command,
@@ -255,6 +263,7 @@ mod tests {
                     args: vec![],
                     cwd: None,
                     label: None,
+                    agent: None,
                 },
             ],
         });
@@ -281,6 +290,28 @@ mod tests {
         let (loaded, warning) = Session::load(dir.path());
         assert_eq!(loaded, s);
         assert_eq!(warning, None);
+    }
+
+    #[test]
+    fn agent_pane_roundtrips_and_needs_no_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default_for(dir.path());
+        let agent = PaneSpec {
+            kind: PaneKind::Agent,
+            command: None,
+            args: vec![],
+            cwd: None,
+            label: None,
+            agent: Some("orrery-reviewer".into()),
+        };
+        s.tabs[0].panes.push(agent.clone());
+        s.save(dir.path()).unwrap();
+        let text = fs::read_to_string(dir.path().join(SESSION_FILE)).unwrap();
+        assert!(text.contains("kind = \"agent\""), "{text}");
+        assert!(text.contains("agent = \"orrery-reviewer\""), "{text}");
+        let (loaded, warning) = Session::load(dir.path());
+        assert_eq!((loaded, warning), (s, None));
+        assert!(launch_for(&agent, dir.path()).is_err());
     }
 
     #[test]
@@ -376,6 +407,7 @@ mod tests {
             args: vec![],
             cwd: None,
             label: None,
+            agent: None,
         };
         assert!(launch_for(&spec, Path::new(".")).is_err());
     }
@@ -389,6 +421,7 @@ mod tests {
             args: vec![],
             cwd: Some(PathBuf::from("sub")),
             label: None,
+            agent: None,
         };
         let launch = launch_for(&spec, dir.path()).unwrap();
         assert_eq!(launch.cwd, dir.path().join("sub"));
@@ -420,6 +453,7 @@ mod tests {
             args: vec![],
             cwd: None,
             label: None,
+            agent: None,
         };
         let launch = launch_in(&spec, dir.path(), dir.path().as_os_str()).unwrap();
         assert!(launch.program.ends_with("cmd.exe"));

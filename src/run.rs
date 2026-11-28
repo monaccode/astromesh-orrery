@@ -7,7 +7,7 @@ use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::MutexGuard;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use ratatui::Terminal;
@@ -23,19 +23,24 @@ use ratatui::crossterm::{cursor, execute};
 use ratatui::layout::Rect;
 
 use crate::RunOptions;
+use crate::agent_pane::AgentPane;
 use crate::app::{Action, App, parse_leader};
 use crate::detect::{Activity, PaneState, pane_state};
 use crate::layout::{inner, pane_rects};
-use crate::mcp::panes::{PaneHost, PaneInfo, PaneRequest, PaneService};
+use crate::mcp::McpServer;
+use crate::mcp::panes::{PaneBridge, PaneHost, PaneInfo, PaneRequest, PaneService};
 use crate::pane::{Pane, PaneEvent, PaneId, Term};
+use crate::runtime::{AstromeshConfig, Runtime as Astromesh};
 use crate::session::{PaneKind, PaneSpec, Session, Split, Tab, launch_for};
-use crate::ui::{PaneView, draw};
+use crate::ui::{Body, PaneView, draw};
 
 /// How long to wait for terminal input before looking at pane events again.
 const POLL: Duration = Duration::from_millis(16);
 /// Redraw at least this often, so "needs you" appears without any event.
 const TICK: Duration = Duration::from_millis(250);
 const FALLBACK_LEADER: &str = "ctrl+space";
+/// What an agent pane shows until the Astromesh link is up.
+const STARTING: &str = "starting Astromesh…";
 
 /// The session to save: `base` settings with the app's tabs, in order, holding each pane's spec.
 fn session_from(app: &App, specs: &HashMap<PaneId, PaneSpec>, base: &Session) -> Session {
@@ -90,13 +95,73 @@ fn frame_input(bytes: Vec<u8>, keys: usize, bracketed_paste: bool) -> Vec<u8> {
     [b"\x1b[200~".as_slice(), &bytes, b"\x1b[201~"].concat()
 }
 
-/// A pane slot: a process (running or exited), or a spawn failure shown as text.
+/// A pane slot: a process (running or exited), a spawn failure shown as text, or a chat with an
+/// Astromesh agent.
 enum Slot {
     Live(Pane),
     Failed {
         spec: PaneSpec,
         screen: Box<vt100::Parser>,
     },
+    Agent {
+        spec: PaneSpec,
+        chat: Chat,
+    },
+}
+
+/// An agent pane's chat: waiting for the Astromesh link, open, or never opened (and why).
+enum Chat {
+    Waiting,
+    Open(Box<AgentPane>),
+    Failed(String),
+}
+
+/// What native agents run on, started lazily by the first agent pane.
+struct Linked {
+    mcp: McpServer,
+    runtime: Astromesh,
+    /// The agents the runtime accepted.
+    agents: Vec<String>,
+}
+
+/// The link with Astromesh, plus the receiver of the MCP server's pane requests.
+type LinkUp = std::result::Result<(Linked, Receiver<PaneRequest>), String>;
+
+enum Link {
+    Off,
+    /// Starting on a background thread, so the UI never waits for it.
+    Starting(Receiver<LinkUp>),
+    Ready(Box<Linked>),
+    Failed(String),
+}
+
+/// Starts the MCP server (serving the pane tools through the loop) and the runtime, and registers
+/// Orrery's agents.
+fn link_up(
+    project: &std::path::Path,
+    cfg: &AstromeshConfig,
+) -> Result<(Linked, Receiver<PaneRequest>)> {
+    let (bridge, requests) = mpsc::channel();
+    let mcp = McpServer::start(project.to_path_buf(), Some(PaneBridge(bridge)))
+        .context("starting Orrery's MCP server")?;
+    let runtime = Astromesh::connect(cfg, project)?;
+    let agents = runtime.register_agents(&mcp, cfg)?;
+    Ok((
+        Linked {
+            mcp,
+            runtime,
+            agents,
+        },
+        requests,
+    ))
+}
+
+/// `orrery-<pane id>-<unix secs>`: new for every pane opened, restored ones included.
+fn session_id(id: PaneId) -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    format!("orrery-{id}-{secs}")
 }
 
 struct Entry {
@@ -109,13 +174,25 @@ impl Entry {
     fn spec(&self) -> &PaneSpec {
         match &self.slot {
             Slot::Live(p) => &p.spec,
-            Slot::Failed { spec, .. } => spec,
+            Slot::Failed { spec, .. } | Slot::Agent { spec, .. } => spec,
         }
     }
 
     fn state(&self, now: Instant, idle_ms: u64) -> PaneState {
         match &self.slot {
-            Slot::Failed { .. } => PaneState::Exited(None),
+            Slot::Failed { .. }
+            | Slot::Agent {
+                chat: Chat::Failed(_),
+                ..
+            } => PaneState::Exited(None),
+            Slot::Agent {
+                chat: Chat::Waiting,
+                ..
+            } => PaneState::Running,
+            Slot::Agent {
+                chat: Chat::Open(p),
+                ..
+            } => p.state(),
             Slot::Live(p) => pane_state(
                 &Activity {
                     last_output: p.last_output(),
@@ -129,10 +206,20 @@ impl Entry {
         }
     }
 
-    /// Writes `bytes` to a live pane as typed input.
+    /// Writes `bytes` to a live pane as typed input. An agent pane takes them as one message
+    /// from an agent.
     fn type_in(&mut self, bytes: &[u8]) -> Result<()> {
-        let Slot::Live(p) = &mut self.slot else {
-            anyhow::bail!("the pane never started");
+        let p = match &mut self.slot {
+            Slot::Live(p) => p,
+            Slot::Agent {
+                chat: Chat::Open(p),
+                ..
+            } => {
+                return p
+                    .type_from_agent(&String::from_utf8_lossy(bytes))
+                    .map_err(|e| anyhow::anyhow!(e));
+            }
+            _ => anyhow::bail!("the pane never started"),
         };
         p.write(bytes)?;
         self.last_input = Some(Instant::now());
@@ -144,6 +231,23 @@ impl Entry {
         match &self.slot {
             Slot::Live(p) => p.screen_text(),
             Slot::Failed { screen, .. } => screen.screen().contents(),
+            Slot::Agent { chat, .. } => match chat {
+                Chat::Waiting => STARTING.into(),
+                Chat::Open(p) => p.screen_text(),
+                Chat::Failed(e) => e.clone(),
+            },
+        }
+    }
+
+    /// When the pane last showed something new.
+    fn last_output(&self, now: Instant) -> Instant {
+        match &self.slot {
+            Slot::Live(p) => p.last_output(),
+            Slot::Agent {
+                chat: Chat::Open(p),
+                ..
+            } => p.last_activity(),
+            _ => now,
         }
     }
 
@@ -154,6 +258,8 @@ impl Entry {
                 let _ = p.resize(rows.max(1), cols.max(1));
             }
             Slot::Failed { screen, .. } => screen.set_size(nz(rows), nz(cols)),
+            // An agent pane lays its chat out at every draw.
+            Slot::Agent { .. } => {}
         }
     }
 }
@@ -172,6 +278,7 @@ fn title(spec: &PaneSpec) -> String {
         PaneKind::Codex => "codex".into(),
         PaneKind::Shell => "shell".into(),
         PaneKind::Command => spec.command.clone().unwrap_or_else(|| "command".into()),
+        PaneKind::Agent => spec.agent.clone().unwrap_or_else(|| "agent".into()),
     }
 }
 
@@ -182,6 +289,14 @@ fn new_spec(kind: PaneKind) -> PaneSpec {
         args: vec![],
         cwd: None,
         label: None,
+        agent: None,
+    }
+}
+
+fn agent_spec(agent: String) -> PaneSpec {
+    PaneSpec {
+        agent: Some(agent),
+        ..new_spec(PaneKind::Agent)
     }
 }
 
@@ -240,17 +355,21 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// A pane's screen for one draw: locked while a process may still write to it.
+/// A pane's content for one draw: a screen locked while a process may still write to it.
 enum Screen<'a> {
     Locked(MutexGuard<'a, Term>),
     Owned(&'a vt100::Parser),
+    Agent(&'a AgentPane),
+    Text(&'a str),
 }
 
 impl Screen<'_> {
-    fn get(&self) -> &vt100::Screen {
+    fn view(&self) -> Body<'_> {
         match self {
-            Screen::Locked(g) => g.screen(),
-            Screen::Owned(p) => p.screen(),
+            Screen::Locked(g) => Body::Screen(g.screen()),
+            Screen::Owned(p) => Body::Screen(p.screen()),
+            Screen::Agent(p) => Body::Agent(p),
+            Screen::Text(t) => Body::Text(t),
         }
     }
 }
@@ -266,6 +385,10 @@ struct Runtime {
     save_error: Option<String>,
     /// Pane-tool waits still pending, re-checked every tick.
     pane_service: PaneService,
+    /// Astromesh for agent panes; off until the first one opens.
+    link: Link,
+    /// The MCP server's pane requests; present exactly while the link is up.
+    pane_requests: Option<Receiver<PaneRequest>>,
 }
 
 impl Runtime {
@@ -293,6 +416,20 @@ impl Runtime {
         self.next_id += 1;
         self.app.add_pane(tab, id);
         let (rows, cols) = self.sizes(tab).last().copied().unwrap_or((1, 1));
+        if spec.kind == PaneKind::Agent {
+            self.ensure_link();
+            let chat = self.open_chat(id, &spec);
+            self.entries.insert(
+                id,
+                Entry {
+                    slot: Slot::Agent { spec, chat },
+                    last_input: None,
+                    had_output_since_input: false,
+                },
+            );
+            self.relayout(tab);
+            return;
+        }
         let spawned = launch_for(&spec, &self.project)
             .and_then(|l| Pane::spawn(id, spec.clone(), &l, rows, cols, self.events.clone()));
         let slot = match spawned {
@@ -313,6 +450,133 @@ impl Runtime {
             },
         );
         self.relayout(tab);
+    }
+
+    /// Starts the Astromesh link on a background thread unless it is up or starting. A failed
+    /// link is retried by the next agent pane.
+    fn ensure_link(&mut self) {
+        if matches!(self.link, Link::Starting(_) | Link::Ready(_)) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let project = self.project.clone();
+        let cfg = self.session.astromesh.clone();
+        let started = std::thread::Builder::new()
+            .name("orrery-astromesh".into())
+            .spawn(move || {
+                let up = link_up(&project, &cfg)
+                    .map_err(|e| format!("could not start Astromesh: {e:#}"));
+                // If Orrery quit meanwhile, dropping the link here stops what it started.
+                let _ = tx.send(up);
+            });
+        self.link = match started {
+            Ok(_) => Link::Starting(rx),
+            Err(e) => Link::Failed(format!("could not start Astromesh: {e}")),
+        };
+    }
+
+    /// The chat of agent pane `id` as far as the link allows.
+    fn open_chat(&self, id: PaneId, spec: &PaneSpec) -> Chat {
+        let Some(agent) = &spec.agent else {
+            return Chat::Failed("this agent pane names no agent (`agent` in session.toml)".into());
+        };
+        match &self.link {
+            Link::Off | Link::Starting(_) => Chat::Waiting,
+            Link::Failed(e) => Chat::Failed(e.clone()),
+            Link::Ready(l) if !l.agents.contains(agent) => Chat::Failed(format!(
+                "agent {agent} is not registered with Astromesh; available: {}",
+                l.agents.join(", ")
+            )),
+            Link::Ready(l) => match AgentPane::open(
+                id,
+                agent,
+                &l.runtime,
+                &l.mcp,
+                session_id(id),
+                self.events.clone(),
+            ) {
+                Ok(p) => Chat::Open(Box::new(p)),
+                Err(e) => Chat::Failed(format!("could not open the agent pane: {e:#}")),
+            },
+        }
+    }
+
+    /// Takes the link once its start finished and opens the agent panes waiting for it.
+    /// Returns whether anything changed.
+    fn poll_link(&mut self) -> bool {
+        let Link::Starting(rx) = &self.link else {
+            return false;
+        };
+        let up = match rx.try_recv() {
+            Ok(up) => up,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("could not start Astromesh: the start thread ended unexpectedly".into())
+            }
+        };
+        self.link = match up {
+            Ok((linked, requests)) => {
+                self.pane_requests = Some(requests);
+                Link::Ready(Box::new(linked))
+            }
+            Err(e) => Link::Failed(e),
+        };
+        let waiting: Vec<(PaneId, PaneSpec)> = self
+            .entries
+            .iter()
+            .filter_map(|(id, e)| match &e.slot {
+                Slot::Agent {
+                    spec,
+                    chat: Chat::Waiting,
+                } => Some((*id, spec.clone())),
+                _ => None,
+            })
+            .collect();
+        for (id, spec) in waiting {
+            let chat = self.open_chat(id, &spec);
+            if let Some(Entry {
+                slot: Slot::Agent { chat: c, .. },
+                ..
+            }) = self.entries.get_mut(&id)
+            {
+                *c = chat;
+            }
+        }
+        true
+    }
+
+    /// Takes what every agent pane's socket delivered. Returns whether anything changed.
+    fn poll_agents(&mut self) -> bool {
+        let mut changed = false;
+        for e in self.entries.values_mut() {
+            if let Slot::Agent {
+                chat: Chat::Open(p),
+                ..
+            } = &mut e.slot
+            {
+                changed |= p.poll();
+            }
+        }
+        changed
+    }
+
+    /// Hands a key to agent pane `id`. Returns `false` when `id` is not an agent pane.
+    fn agent_key(&mut self, id: PaneId, key: event::KeyEvent) -> bool {
+        match self.entries.get_mut(&id).map(|e| &mut e.slot) {
+            Some(Slot::Agent { chat, .. }) => {
+                if let Chat::Open(p) = chat {
+                    p.key(key);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Stops what the link started: the pane requests go with the MCP server and the runtime.
+    fn unlink(&mut self) {
+        self.pane_requests = None;
+        self.link = Link::Off;
     }
 
     /// Resizes every pane of `tab` to its current rect.
@@ -398,6 +662,7 @@ impl Runtime {
         match action {
             Action::Send(id, bytes) => self.send(Typed { id, bytes, keys: 1 }),
             Action::Spawn { tab, kind } => self.spawn(tab, new_spec(kind)),
+            Action::SpawnAgent { tab, agent } => self.spawn(tab, agent_spec(agent)),
             Action::Close(id) => {
                 let tab = self.app.tabs.iter().position(|t| t.panes.contains(&id));
                 let tabs_before = self.app.tabs.len();
@@ -433,6 +698,11 @@ impl Runtime {
                 let screen = match &e.slot {
                     Slot::Live(p) => Screen::Locked(p.screen()),
                     Slot::Failed { screen, .. } => Screen::Owned(screen),
+                    Slot::Agent { chat, .. } => match chat {
+                        Chat::Waiting => Screen::Text(STARTING),
+                        Chat::Open(p) => Screen::Agent(p),
+                        Chat::Failed(e) => Screen::Text(e),
+                    },
                 };
                 (*id, title(e.spec()), states[id], screen)
             })
@@ -443,7 +713,7 @@ impl Runtime {
                 id: *id,
                 title: title.clone(),
                 state: *state,
-                screen: screen.get(),
+                body: screen.view(),
             })
             .collect();
         terminal
@@ -465,10 +735,7 @@ impl PaneHost for Runtime {
                 kind: e.spec().kind.clone(),
                 label: title(e.spec()),
                 state: e.state(now, self.session.idle_ms),
-                last_output: match &e.slot {
-                    Slot::Live(p) => p.last_output(),
-                    Slot::Failed { .. } => now,
-                },
+                last_output: e.last_output(now),
             })
             .collect();
         panes.sort_by_key(|p| p.id);
@@ -484,8 +751,25 @@ impl PaneHost for Runtime {
         e.type_in(bytes).map_err(|err| format!("{err:#}"))
     }
 
-    /// Opens the pane at the end of the active tab, keeping the user's focus where it was.
-    fn spawn(&mut self, kind: PaneKind) -> std::result::Result<PaneId, String> {
+    /// Opens the pane at the end of the active tab, keeping the user's focus where it was. An
+    /// agent pane must name an agent the runtime accepted.
+    fn spawn(
+        &mut self,
+        kind: PaneKind,
+        agent: Option<String>,
+    ) -> std::result::Result<PaneId, String> {
+        if kind == PaneKind::Agent {
+            let name = agent.as_deref().ok_or("kind agent needs `agent`")?;
+            let Link::Ready(l) = &self.link else {
+                return Err("Astromesh is not running in this Orrery".into());
+            };
+            if !l.agents.iter().any(|a| a == name) {
+                return Err(format!(
+                    "unknown agent {name}; available: {}",
+                    l.agents.join(", ")
+                ));
+            }
+        }
         if self.app.tabs.is_empty() {
             self.app.add_tab("main".into(), Split::Vertical);
             self.app.active = 0;
@@ -494,12 +778,24 @@ impl PaneHost for Runtime {
         let focus = self.app.tabs[tab].focus;
         let had_panes = !self.app.tabs[tab].panes.is_empty();
         let id = self.next_id;
-        Runtime::spawn(self, tab, new_spec(kind));
+        Runtime::spawn(
+            self,
+            tab,
+            PaneSpec {
+                agent,
+                ..new_spec(kind)
+            },
+        );
         if had_panes {
             self.app.tabs[tab].focus = focus;
         }
         match self.entries.get(&id).map(|e| &e.slot) {
             Some(Slot::Live(_)) => Ok(id),
+            Some(Slot::Agent {
+                chat: Chat::Failed(e),
+                ..
+            }) => Err(format!("pane {id} did not start: {e}")),
+            Some(Slot::Agent { .. }) => Ok(id),
             Some(Slot::Failed { screen, .. }) => Err(format!(
                 "pane {id} did not start: {}",
                 screen.screen().contents().trim()
@@ -536,6 +832,8 @@ pub fn run(opts: RunOptions) -> Result<()> {
         size: Rect::new(0, 0, cols, rows),
         save_error: None,
         pane_service: PaneService::default(),
+        link: Link::Off,
+        pane_requests: None,
     };
     for tab in rt.session.tabs.clone() {
         let ti = rt.app.add_tab(tab.name, tab.split);
@@ -548,12 +846,13 @@ pub fn run(opts: RunOptions) -> Result<()> {
         t.focus = 0;
     }
 
-    // No pane bridge until an MCP server is started for this session.
-    let result = event_loop(&mut rt, &mut terminal, &rx, None);
-    // Dropping the panes kills their processes.
+    let result = event_loop(&mut rt, &mut terminal, &rx);
+    // Dropping the panes kills their processes and closes their chats.
     rt.entries.clear();
     drop(terminal);
     drop(guard);
+    // With the terminal back, stop the MCP server and the runtime Orrery started.
+    rt.unlink();
     if let Some(e) = &rt.save_error {
         eprintln!("orrery: {e}");
     }
@@ -564,7 +863,6 @@ fn event_loop(
     rt: &mut Runtime,
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     rx: &Receiver<PaneEvent>,
-    pane_requests: Option<&Receiver<PaneRequest>>,
 ) -> Result<()> {
     let mut dirty = true;
     let mut last_draw = Instant::now();
@@ -573,8 +871,11 @@ fn event_loop(
             rt.pane_event(ev);
             dirty = true;
         }
-        if let Some(requests) = pane_requests {
-            dirty |= rt.serve_pane_requests(requests);
+        dirty |= rt.poll_link();
+        dirty |= rt.poll_agents();
+        if let Some(requests) = rt.pane_requests.take() {
+            dirty |= rt.serve_pane_requests(&requests);
+            rt.pane_requests = Some(requests);
         }
         // Wait briefly for input, then take everything already queued without waiting. What is
         // typed in the batch is written per pane at the end of it, or before any other action.
@@ -588,7 +889,10 @@ fn event_loop(
                     let lookup = |id| states.get(&id).copied().unwrap_or(PaneState::Running);
                     for action in rt.app.handle_key(key, &lookup) {
                         if let Action::Send(id, bytes) = action {
-                            pending.push((id, bytes));
+                            // An agent pane takes the key itself, not its bytes.
+                            if !rt.agent_key(id, key) {
+                                pending.push((id, bytes));
+                            }
                             continue;
                         }
                         rt.flush(&mut pending);
@@ -629,6 +933,7 @@ mod tests {
             args: vec![],
             cwd: None,
             label: None,
+            agent: None,
         }
     }
 
@@ -647,8 +952,52 @@ mod tests {
             size: Rect::new(0, 0, 120, 40),
             save_error: None,
             pane_service: PaneService::default(),
+            link: Link::Off,
+            pane_requests: None,
         };
         (rt, rx)
+    }
+
+    #[test]
+    fn agent_pane_waits_for_astromesh_then_shows_why_it_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut rt, _events) = headless(dir.path());
+        rt.spawn(0, spec(PaneKind::Shell));
+        // A start the test controls, instead of a real runtime.
+        let (up, starting) = mpsc::channel();
+        rt.link = Link::Starting(starting);
+        rt.apply(Action::SpawnAgent {
+            tab: 0,
+            agent: "orrery-coder".into(),
+        });
+        assert_eq!(rt.app.tabs[0].panes, vec![1, 2]);
+        assert_eq!(rt.screen_text(2).as_deref(), Some(STARTING));
+        assert_eq!(rt.states()[&2], PaneState::Running);
+        assert!(!rt.poll_link(), "still starting");
+        // Keys reach the agent pane, never the shell next to it.
+        let a = event::KeyEvent::from(event::KeyCode::Char('a'));
+        assert!(rt.agent_key(2, a));
+        assert!(!rt.agent_key(1, a));
+
+        up.send(Err("could not start Astromesh: uvx not found".into()))
+            .unwrap();
+        assert!(rt.poll_link());
+        assert!(matches!(rt.link, Link::Failed(_)));
+        assert!(rt.pane_requests.is_none());
+        assert_eq!(
+            rt.screen_text(2).as_deref(),
+            Some("could not start Astromesh: uvx not found")
+        );
+        assert_eq!(rt.states()[&2], PaneState::Exited(None));
+        // The rest of Orrery keeps working.
+        assert!(matches!(rt.entries[&1].slot, Slot::Live(_)));
+        // The spec is saved as an agent pane, and the tools refuse agents without a link.
+        assert_eq!(rt.entries[&2].spec(), &agent_spec("orrery-coder".into()));
+        let err = PaneHost::spawn(&mut rt, PaneKind::Agent, Some("orrery-coder".into()));
+        assert!(err.unwrap_err().contains("not running"));
+        let listed = rt.panes();
+        assert_eq!(listed[1].kind, PaneKind::Agent);
+        assert_eq!(listed[1].label, "orrery-coder");
     }
 
     #[test]
