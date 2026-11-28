@@ -13,16 +13,21 @@ const INIT_BODY: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params
 
 /// POSTs an initialize request by hand and returns the HTTP status code.
 fn post_initialize(server: &McpServer, auth: Option<&str>) -> u16 {
+    request_status(server, "POST", auth, INIT_BODY)
+}
+
+/// Sends a raw HTTP request to `/mcp` and returns the status code.
+fn request_status(server: &McpServer, method: &str, auth: Option<&str>, body: &str) -> u16 {
     let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
     let auth = auth
         .map(|a| format!("Authorization: {a}\r\n"))
         .unwrap_or_default();
     let request = format!(
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n\
+        "{method} /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n\
          Accept: application/json, text/event-stream\r\n{auth}Content-Length: {}\r\n\
-         Connection: close\r\n\r\n{INIT_BODY}",
+         Connection: close\r\n\r\n{body}",
         server.port,
-        INIT_BODY.len()
+        body.len()
     );
     stream.write_all(request.as_bytes()).unwrap();
     let mut head = [0u8; 12];
@@ -41,6 +46,15 @@ fn server() -> (tempfile::TempDir, McpServer) {
 fn no_token_is_401() {
     let (_dir, server) = server();
     assert_eq!(post_initialize(&server, None), 401);
+}
+
+#[test]
+fn get_and_delete_without_token_are_401() {
+    let (_dir, server) = server();
+    assert_eq!(request_status(&server, "GET", None, ""), 401);
+    assert_eq!(request_status(&server, "DELETE", None, ""), 401);
+    let wrong = format!("Bearer {}", "f".repeat(64));
+    assert_eq!(request_status(&server, "DELETE", Some(&wrong), ""), 401);
 }
 
 #[test]

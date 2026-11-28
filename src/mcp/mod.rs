@@ -56,6 +56,11 @@ impl McpServer {
             .enable_all()
             .build()
             .context("cannot start the MCP server runtime")?;
+        let listener = {
+            let _guard = runtime.enter();
+            tokio::net::TcpListener::from_std(listener)
+                .context("cannot register the MCP listener with the runtime")?
+        };
         let thread = std::thread::Builder::new()
             .name("orrery-mcp".into())
             .spawn({
@@ -97,15 +102,12 @@ fn new_token() -> anyhow::Result<String> {
 
 fn serve(
     runtime: tokio::runtime::Runtime,
-    listener: StdTcpListener,
+    listener: tokio::net::TcpListener,
     root: PathBuf,
     token: String,
     shutdown: CancellationToken,
 ) {
     runtime.block_on(async move {
-        let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
-            return;
-        };
         let config = StreamableHttpServerConfig::default()
             .with_allowed_hosts(["127.0.0.1", "localhost"])
             .with_cancellation_token(shutdown.child_token());

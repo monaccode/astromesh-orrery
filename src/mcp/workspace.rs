@@ -3,7 +3,8 @@
 //! Every function here is synchronous and returns `Err(message)` for anything the
 //! model should see as a failed tool call (escape attempts, bad arguments, I/O errors).
 
-use std::io::Read;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -26,6 +27,10 @@ pub const GREP_MAX_MATCHES: usize = 500;
 pub const OUTPUT_MAX_BYTES: usize = 64 * 1024;
 /// Default `run_command` timeout.
 pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+/// Longest `run_command` timeout; larger requests are lowered to it.
+pub const MAX_TIMEOUT_MS: u64 = 600_000;
+/// Files larger than this are skipped by `grep` (and named in its result).
+pub const GREP_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 const TRUNCATED: &str = "[truncated]";
 
@@ -38,12 +43,27 @@ const TRUNCATED: &str = "[truncated]";
 pub fn confine(root: &Path, requested: &str) -> Result<PathBuf, String> {
     let root = dunce::canonicalize(root)
         .map_err(|e| format!("workspace root {} is not accessible: {e}", root.display()))?;
+    let escapes = || format!("path {requested} escapes the workspace root");
     let requested_path = Path::new(requested);
+    // A drive-relative request (`C:foo`) would resolve against another drive's cwd.
+    if !requested_path.is_absolute()
+        && requested_path
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_)))
+    {
+        return Err(escapes());
+    }
     let joined = if requested_path.is_absolute() {
         requested_path.to_path_buf()
     } else {
         root.join(requested_path)
     };
+    // Lexical check before touching the filesystem: an absolute request elsewhere (a UNC
+    // share, a device path) must never be stat'ed, since on Windows that alone opens an
+    // SMB connection and can leak NTLM credentials.
+    if !is_within(&root, &joined) {
+        return Err(escapes());
+    }
 
     // Deepest ancestor that exists. `symlink_metadata` (not `exists`) so a dangling
     // symlink counts as existing and then fails to canonicalize, instead of being
@@ -56,7 +76,7 @@ pub fn confine(root: &Path, requested: &str) -> Result<PathBuf, String> {
                 tail.push(name);
                 ancestor = parent;
             }
-            _ => return Err(format!("path {requested} escapes the workspace root")),
+            _ => return Err(escapes()),
         }
     }
     let mut resolved =
@@ -68,7 +88,7 @@ pub fn confine(root: &Path, requested: &str) -> Result<PathBuf, String> {
     if is_within(&root, &resolved) {
         Ok(resolved)
     } else {
-        Err(format!("path {requested} escapes the workspace root"))
+        Err(escapes())
     }
 }
 
@@ -86,7 +106,25 @@ fn is_within(root: &Path, path: &Path) -> bool {
 
 #[cfg(windows)]
 fn same_component(a: Component, b: Component) -> bool {
-    a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase()
+    use std::path::Prefix;
+    // `C:` and `\\?\C:` name the same drive (and likewise for UNC); every other prefix
+    // kind compares by its full text.
+    fn key(c: Component) -> String {
+        let key = match c {
+            Component::Prefix(p) => match p.kind() {
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => format!("disk:{}", d as char),
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => format!(
+                    "unc:{}\\{}",
+                    server.to_string_lossy(),
+                    share.to_string_lossy()
+                ),
+                _ => format!("other:{}", p.as_os_str().to_string_lossy()),
+            },
+            other => other.as_os_str().to_string_lossy().into_owned(),
+        };
+        key.to_lowercase()
+    }
+    key(a) == key(b)
 }
 
 #[cfg(not(windows))]
@@ -113,24 +151,9 @@ fn canonical_root(root: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("workspace root {} is not accessible: {e}", root.display()))
 }
 
-/// Cuts `text` to at most `max` bytes on a char boundary, appending `[truncated]`.
-fn cap_text(mut text: String, max: usize) -> String {
-    if text.len() > max {
-        let mut cut = max;
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        text.truncate(cut);
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(TRUNCATED);
-    }
-    text
-}
-
 /// Reads a text file. `offset` is the number of lines to skip, `limit` the maximum
-/// number of lines to return. Output is capped at [`READ_MAX_BYTES`].
+/// number of lines to return. Output is capped at [`READ_MAX_BYTES`]. The file is
+/// streamed: skipped lines are read without being kept, and reading stops at the cap.
 pub fn read_file(
     root: &Path,
     path: &str,
@@ -138,18 +161,40 @@ pub fn read_file(
     limit: Option<usize>,
 ) -> Result<String, String> {
     let file = confine(root, path)?;
-    let bytes = std::fs::read(&file).map_err(|e| format!("cannot read {path}: {e}"))?;
-    let text = String::from_utf8(bytes).map_err(|_| format!("{path} is not a UTF-8 text file"))?;
-    let text = if offset.is_some() || limit.is_some() {
-        let lines = text
-            .split_inclusive('\n')
-            .skip(offset.unwrap_or(0))
-            .take(limit.unwrap_or(usize::MAX));
-        lines.collect::<String>()
-    } else {
-        text
+    let read_err = |e: std::io::Error| format!("cannot read {path}: {e}");
+    let mut reader = BufReader::new(File::open(&file).map_err(read_err)?);
+    for _ in 0..offset.unwrap_or(0) {
+        if reader.skip_until(b'\n').map_err(read_err)? == 0 {
+            break;
+        }
+    }
+    let mut window = Vec::new();
+    let mut capped = (&mut reader).take(READ_MAX_BYTES as u64 + 1);
+    for _ in 0..limit.unwrap_or(usize::MAX) {
+        if capped.read_until(b'\n', &mut window).map_err(read_err)? == 0 {
+            break;
+        }
+    }
+    let truncated = window.len() > READ_MAX_BYTES;
+    window.truncate(READ_MAX_BYTES);
+    let mut text = match String::from_utf8(window) {
+        Ok(text) => text,
+        // The cap may split a multi-byte char at the very end; anything else is binary.
+        Err(e) if truncated && e.utf8_error().error_len().is_none() => {
+            let valid = e.utf8_error().valid_up_to();
+            let mut bytes = e.into_bytes();
+            bytes.truncate(valid);
+            String::from_utf8(bytes).expect("valid UTF-8 prefix")
+        }
+        Err(_) => return Err(format!("{path} is not a UTF-8 text file")),
     };
-    Ok(cap_text(text, READ_MAX_BYTES))
+    if truncated {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(TRUNCATED);
+    }
+    Ok(text)
 }
 
 /// Writes `content` to a file, creating parent directories inside the root.
@@ -243,19 +288,39 @@ pub fn grep(
     let start = confine(&root, path.unwrap_or("."))?;
     let matcher = glob_matcher(glob)?;
     let mut out = Vec::new();
+    let mut skipped = Vec::new();
     'files: for (file, rel) in walk_files(&root, &start, matcher.as_ref()) {
-        let Ok(text) = std::fs::read_to_string(&file) else {
-            continue; // binary or unreadable
+        if std::fs::metadata(&file).is_ok_and(|m| m.len() > GREP_MAX_FILE_BYTES) {
+            skipped.push(rel);
+            continue;
+        }
+        let Ok(handle) = File::open(&file) else {
+            continue;
         };
-        for (n, line) in text.lines().enumerate() {
-            if re.is_match(line) {
-                if out.len() == GREP_MAX_MATCHES {
-                    out.push(TRUNCATED.to_string());
-                    break 'files;
-                }
-                out.push(format!("{rel}:{}: {line}", n + 1));
+        // A file's matches count only if the whole file is UTF-8 text.
+        let mut found = Vec::new();
+        for (n, line) in BufReader::new(handle).lines().enumerate() {
+            let Ok(line) = line else {
+                continue 'files; // binary or unreadable
+            };
+            if re.is_match(&line) {
+                found.push(format!("{rel}:{}: {line}", n + 1));
             }
         }
+        for m in found {
+            if out.len() == GREP_MAX_MATCHES {
+                out.push(TRUNCATED.to_string());
+                break 'files;
+            }
+            out.push(m);
+        }
+    }
+    if !skipped.is_empty() {
+        out.push(format!(
+            "[skipped {} file(s) over 4 MiB: {}]",
+            skipped.len(),
+            skipped.join(", ")
+        ));
     }
     Ok(out.join("\n"))
 }
@@ -275,7 +340,8 @@ pub fn run_command(
     if !dir.is_dir() {
         return Err(format!("cwd {} is not a directory", cwd.unwrap_or(".")));
     }
-    let timeout = Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
+    let timeout =
+        Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS));
 
     let mut cmd = shell(command);
     cmd.current_dir(&dir)
@@ -559,6 +625,73 @@ mod tests {
         // A verbatim root (what std::fs::canonicalize returns) still works.
         let verbatim = std::fs::canonicalize(&root).unwrap();
         assert!(confine(&verbatim, "file.txt").is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unc_and_device_paths_rejected_without_fs_access() {
+        let (_d, root) = tmp();
+        // `.invalid` never resolves; a stat would hang on name resolution / SMB, so
+        // the time bound shows the check is lexical.
+        for requested in [
+            r"\\attacker.invalid\share\x",
+            "//attacker.invalid/share/x",
+            r"\\.\pipe\x",
+            r"\\?\UNC\attacker.invalid\share\x",
+            r"\\?\GLOBALROOT\Device\x",
+            "C:relative.txt",
+        ] {
+            let started = Instant::now();
+            let err = confine(&root, requested).unwrap_err();
+            assert!(err.contains("escapes"), "{requested}: {err}");
+            assert!(
+                started.elapsed() < Duration::from_millis(200),
+                "{requested} took {:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn read_file_large_file_is_bounded() {
+        let (_d, root) = tmp();
+        let big = fs::File::create(root.join("big.txt")).unwrap();
+        big.set_len(300 * 1024 * 1024 + 7).unwrap(); // zeros, no newline
+        drop(big);
+        let started = Instant::now();
+        let text = read_file(&root, "big.txt", None, None).unwrap();
+        assert!(text.ends_with(TRUNCATED));
+        assert!(text.len() <= READ_MAX_BYTES + TRUNCATED.len() + 1);
+        let text = read_file(&root, "big.txt", None, Some(1)).unwrap();
+        assert!(text.ends_with(TRUNCATED));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        // A multi-byte char split by the cap is dropped, not reported as binary.
+        fs::write(root.join("utf8.txt"), "é".repeat(READ_MAX_BYTES)).unwrap();
+        let text = read_file(&root, "utf8.txt", None, None).unwrap();
+        assert!(text.ends_with(TRUNCATED));
+    }
+
+    #[test]
+    fn grep_skips_huge_files() {
+        let (_d, root) = tmp();
+        let mut huge = "needle\n".to_string();
+        huge.push_str(&"x".repeat(GREP_MAX_FILE_BYTES as usize));
+        fs::write(root.join("huge.txt"), huge).unwrap();
+        fs::write(root.join("small.txt"), "a needle\n").unwrap();
+        fs::write(
+            root.join("bin.dat"),
+            [b'n', b'e', b'e', b'd', b'l', b'e', b'\n', 0xff],
+        )
+        .unwrap();
+        let out = grep(&root, "needle", None, None).unwrap();
+        assert_eq!(
+            out,
+            "small.txt:1: a needle\n[skipped 1 file(s) over 4 MiB: huge.txt]"
+        );
     }
 
     #[test]
