@@ -77,6 +77,9 @@
 - El prompt de `orrery-supervisor` nombra las tools como las ve el modelo (`orrery_list_panes`,
   `orrery_spawn_pane`, …: el core registra cada tool MCP como `<servidor>_<tool>`), no por su
   nombre en el catálogo.
+- `[astromesh] url` y `ASTROMESH_URL` solo aceptan `http://` en `127.0.0.1`, `[::1]` o
+  `localhost`: cada corrida le pasa al runtime el token del servidor MCP (y con él los archivos y la
+  shell del proyecto), así que otro host se rechaza con un error que lo nombra y explica por qué.
 
 ## [0.0.1] - 2026-11-27
 

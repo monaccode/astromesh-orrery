@@ -120,6 +120,9 @@ model_name = "llama3.1:8b"             # model of every bundled agent
 - With `url` (or the `ASTROMESH_URL` environment variable) Orrery uses that runtime. Without it,
   Orrery runs `uvx --from <core> uvicorn astromesh.api.main:app` on a free port of `127.0.0.1`,
   writes its output to `.orrery/astromesh.log` and stops it when you quit. `uv` must be on `PATH`.
+- `url` must be `http://` on `127.0.0.1`, `[::1]` or `localhost`; any other host is refused with
+  an error naming it. Every run hands the runtime the MCP server's token, and with it the project's
+  files and shell, so Orrery only talks to a runtime on the same machine.
 - **Until 0.76.0 is published**, the default `core` cannot be installed. Set `core` to a local
   checkout of the Astromesh core that has the Orrery changes (for example `core = 'D:\monaccode\astromesh[mcp]'`),
   or set `url` to a runtime you already run, started with `ASTROMESH_MCP_ALLOW_LOOPBACK=1`.
@@ -130,7 +133,7 @@ model_name = "llama3.1:8b"             # model of every bundled agent
   single-user local runtime**, never on a shared or multi-tenant one.
 
 > **Trust.** A `.orrery/session.toml` can name a `core` package that `uvx` installs and runs, a
-> `url` the agents talk to, and command panes. Treat a checked-in `session.toml` like any script in
+> loopback `url` the agents talk to, and command panes. Treat a checked-in `session.toml` like any script in
 > the repository: read it before you open the project in Orrery.
 
 ### Confirmations

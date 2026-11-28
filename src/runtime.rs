@@ -213,6 +213,7 @@ pub(crate) fn connect_watched_in(
     let given = cfg.url.clone().or(env_url).filter(|u| !u.trim().is_empty());
     if let Some(url) = given {
         let base_url = url.trim().trim_end_matches('/').to_string();
+        require_loopback(&base_url)?;
         if !answers(&http_agent(Duration::from_secs(5)), &base_url) {
             bail!("no Astromesh runtime answers at {base_url} (GET /v1/agents)");
         }
@@ -223,6 +224,38 @@ pub(crate) fn connect_watched_in(
         });
     }
     start(cfg, project, path, kill)
+}
+
+/// Fails unless `url` is `http://` on `127.0.0.1`, `[::1]` or `localhost`. Every run sends the
+/// runtime the MCP server's token, and the runtime then drives the project's files and shell:
+/// a runtime on another machine would get both over plain HTTP.
+fn require_loopback(url: &str) -> Result<()> {
+    let why = "Orrery sends the runtime its MCP token and lets it edit the project and run \
+               commands, so it only talks to a runtime on this machine (127.0.0.1, ::1 or \
+               localhost)";
+    let Some(rest) = url.strip_prefix("http://") else {
+        bail!("the Astromesh url {url} must start with http://: {why}");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((host, after)) => (host, after.strip_prefix(':').or(Some(after))),
+            None => (authority, None),
+        },
+        None => match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    let port_ok = port.is_none_or(|p| p.is_empty() || p.bytes().all(|b| b.is_ascii_digit()));
+    let host_ok = matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "::1" | "localhost"
+    );
+    if !host_ok || !port_ok || authority.contains('@') {
+        bail!("the Astromesh url {url} points at host `{host}`, which is not loopback: {why}");
+    }
+    Ok(())
 }
 
 /// Starts `uvx --from <core> uvicorn astromesh.api.main:app` on a free port and waits for it.
@@ -616,6 +649,75 @@ mod tests {
             panic!("a runtime answering 503 is not ready");
         };
         assert!(format!("{e:#}").contains(&url), "{e:#}");
+    }
+
+    #[test]
+    fn remote_url_rejected() {
+        let project = tempfile::tempdir().unwrap();
+        for (url, host) in [
+            ("http://10.0.0.5:8000", "10.0.0.5"),
+            ("http://astromesh.example.com", "astromesh.example.com"),
+            ("http://127.0.0.2:8000", "127.0.0.2"),
+            ("http://[::2]:8000", "::2"),
+            (
+                "http://127.0.0.1@evil.example.com",
+                "127.0.0.1@evil.example.com",
+            ),
+            (
+                "http://localhost.evil.example.com",
+                "localhost.evil.example.com",
+            ),
+        ] {
+            for (cfg_url, env_url) in [(Some(url.to_string()), None), (None, Some(url.to_string()))]
+            {
+                let cfg = AstromeshConfig {
+                    url: cfg_url,
+                    ..AstromeshConfig::default()
+                };
+                let Err(e) = connect_in(
+                    &cfg,
+                    project.path(),
+                    env_url,
+                    empty_path().path().as_os_str(),
+                ) else {
+                    panic!("{url} is not loopback");
+                };
+                let msg = format!("{e:#}");
+                assert!(msg.contains(&format!("`{host}`")), "{msg}");
+                assert!(
+                    msg.contains("not loopback") && msg.contains("token"),
+                    "{msg}"
+                );
+            }
+        }
+        let Err(e) = require_loopback("https://127.0.0.1:8000") else {
+            panic!("only http:// is accepted");
+        };
+        assert!(format!("{e:#}").contains("http://"), "{e:#}");
+    }
+
+    #[test]
+    fn loopback_urls_accepted() {
+        for url in [
+            "http://127.0.0.1:8000",
+            "http://127.0.0.1",
+            "http://[::1]:8000",
+            "http://localhost:8000",
+            "http://LOCALHOST:8000/",
+            "http://localhost:8000/prefix",
+        ] {
+            require_loopback(url).unwrap_or_else(|e| panic!("{url}: {e:#}"));
+        }
+        // And the whole connect path takes one (the stub listens on 127.0.0.1).
+        let (url, _) = stub(|_, _| 200);
+        let project = tempfile::tempdir().unwrap();
+        let runtime = connect_in(
+            &AstromeshConfig::default(),
+            project.path(),
+            Some(url.replace("127.0.0.1", "localhost")),
+            empty_path().path().as_os_str(),
+        );
+        assert!(runtime.is_ok(), "{:#}", runtime.err().unwrap());
     }
 
     #[test]
