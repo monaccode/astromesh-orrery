@@ -44,7 +44,7 @@
   del runtime. `Runtime::connections` arma el bundle por corrida (`orrery` → `base_url` del
   servidor MCP + token), que nunca se guarda en los manifiestos.
 - Paneles de agentes Astromesh (`orrery::agent_pane`, `kind = "agent"` + `agent` en
-  `session.toml`): un chat sobre `ws://<runtime>/v1/ws/agent/{nombre}?session_id=orrery-<id>-<unix>`
+  `session.toml`): un chat sobre `ws://<runtime>/v1/ws/agent/{nombre}?session_id=orrery-<id>-<unix>-<8 hex>`
   con un cliente `tungstenite` bloqueante en un hilo por panel. Tecla líder `n 4` y luego `1`
   coder, `2` reviewer, `3` supervisor. Cada mensaje lleva `origen: "humano"` y el bundle
   `connections`, que no se muestra, no se loguea ni se guarda. La transcripción junta los tokens en
@@ -56,7 +56,17 @@
   paneles) y el runtime arrancan recién con el primer panel de agente, nuevo o restaurado, en un
   hilo aparte: el panel muestra "starting Astromesh…" y, si falla, el error (con la cola del log);
   el resto de Orrery sigue andando y el próximo panel de agente reintenta. Al salir se cierran los
-  chats y después se detienen el servidor MCP y el runtime.
+  chats y después se detienen el servidor MCP y el runtime; si el runtime todavía estaba
+  arrancando, se mata su grupo de procesos en ese momento (en Unix el hilo de arranque no llega a
+  soltarlo; en Windows lo cierra el job object). Solo una pulsación suelta de `y`/`n` contesta: dentro
+  de una ráfaga (pegado, tecleo rápido) o repetida es texto. Las escrituras al WebSocket tienen
+  timeout de 10 s.
+
+### Fixed
+
+- En Linux, matar el árbol de procesos (`run_command` con timeout, y el runtime que arranca
+  Orrery) no mataba nada: `kill -KILL -<pgid>` de procps-ng toma `-<pgid>` como opción. Ahora se
+  pasa `--` antes del grupo.
 
 ## [0.0.1] - 2026-11-27
 

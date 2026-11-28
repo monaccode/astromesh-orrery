@@ -517,14 +517,26 @@ impl ProcessTree {
     }
 
     pub(crate) fn kill(&self, child: &mut std::process::Child) {
-        let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{}", self.0)])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        kill_group(self.0);
         let _ = child.kill();
     }
+
+    /// The process group id, for killing the tree without the `Child`.
+    pub(crate) fn group(&self) -> u32 {
+        self.0
+    }
+}
+
+/// Sends `SIGKILL` to process group `pgid`. The `--` matters: procps-ng `kill` (Linux) reads a
+/// bare `-<pgid>` after the signal as an option and fails without killing anything.
+#[cfg(unix)]
+pub(crate) fn kill_group(pgid: u32) {
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pgid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 #[cfg(test)]

@@ -28,9 +28,9 @@ use crate::app::{Action, App, parse_leader};
 use crate::detect::{Activity, PaneState, pane_state};
 use crate::layout::{inner, pane_rects};
 use crate::mcp::McpServer;
-use crate::mcp::panes::{PaneBridge, PaneHost, PaneInfo, PaneRequest, PaneService};
+use crate::mcp::panes::{PaneBridge, PaneHost, PaneInfo, PaneRequest, PaneService, typed_bytes};
 use crate::pane::{Pane, PaneEvent, PaneId, Term};
-use crate::runtime::{AstromeshConfig, Runtime as Astromesh};
+use crate::runtime::{AstromeshConfig, KillSwitch, Runtime as Astromesh};
 use crate::session::{PaneKind, PaneSpec, Session, Split, Tab, launch_for};
 use crate::ui::{Body, PaneView, draw};
 
@@ -130,7 +130,8 @@ type LinkUp = std::result::Result<(Linked, Receiver<PaneRequest>), String>;
 enum Link {
     Off,
     /// Starting on a background thread, so the UI never waits for it.
-    Starting(Receiver<LinkUp>),
+    /// The switch kills the runtime process if Orrery quits before the start hands it over.
+    Starting(Receiver<LinkUp>, KillSwitch),
     Ready(Box<Linked>),
     Failed(String),
 }
@@ -140,11 +141,12 @@ enum Link {
 fn link_up(
     project: &std::path::Path,
     cfg: &AstromeshConfig,
+    kill: &KillSwitch,
 ) -> Result<(Linked, Receiver<PaneRequest>)> {
     let (bridge, requests) = mpsc::channel();
     let mcp = McpServer::start(project.to_path_buf(), Some(PaneBridge(bridge)))
         .context("starting Orrery's MCP server")?;
-    let runtime = Astromesh::connect(cfg, project)?;
+    let runtime = Astromesh::connect_watched(cfg, project, kill)?;
     let agents = runtime.register_agents(&mcp, cfg)?;
     Ok((
         Linked {
@@ -156,12 +158,41 @@ fn link_up(
     ))
 }
 
-/// `orrery-<pane id>-<unix secs>`: new for every pane opened, restored ones included.
+/// `orrery-<pane id>-<unix secs>-<8 hex>`: new for every pane opened, restored ones included,
+/// even when Orrery restarts within the same second.
 fn session_id(id: PaneId) -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    format!("orrery-{id}-{secs}")
+    let mut bytes = [0u8; 4];
+    // Without OS randomness the suffix falls back to the clock's nanoseconds.
+    if getrandom::fill(&mut bytes).is_err() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        bytes = nanos.to_le_bytes();
+    }
+    let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("orrery-{id}-{secs}-{suffix}")
+}
+
+/// What one input batch typed: bytes per process pane, keys per agent pane, in order.
+#[derive(Default)]
+struct Batch {
+    sends: Vec<(PaneId, Vec<u8>)>,
+    agent_keys: Vec<(PaneId, event::KeyEvent)>,
+}
+
+/// The keys of one batch grouped per pane, in the order panes first appear.
+fn group_keys(keys: Vec<(PaneId, event::KeyEvent)>) -> Vec<(PaneId, Vec<event::KeyEvent>)> {
+    let mut out: Vec<(PaneId, Vec<event::KeyEvent>)> = Vec::new();
+    for (id, key) in keys {
+        match out.iter_mut().find(|(i, _)| *i == id) {
+            Some((_, keys)) => keys.push(key),
+            None => out.push((id, vec![key])),
+        }
+    }
+    out
 }
 
 struct Entry {
@@ -206,20 +237,12 @@ impl Entry {
         }
     }
 
-    /// Writes `bytes` to a live pane as typed input. An agent pane takes them as one message
-    /// from an agent.
+    /// Writes `bytes` to a live pane as typed input.
     fn type_in(&mut self, bytes: &[u8]) -> Result<()> {
         let p = match &mut self.slot {
             Slot::Live(p) => p,
-            Slot::Agent {
-                chat: Chat::Open(p),
-                ..
-            } => {
-                return p
-                    .type_from_agent(&String::from_utf8_lossy(bytes))
-                    .map_err(|e| anyhow::anyhow!(e));
-            }
-            _ => anyhow::bail!("the pane never started"),
+            Slot::Agent { .. } => anyhow::bail!("an agent pane takes text, not keystrokes"),
+            Slot::Failed { .. } => anyhow::bail!("the pane never started"),
         };
         p.write(bytes)?;
         self.last_input = Some(Instant::now());
@@ -455,22 +478,24 @@ impl Runtime {
     /// Starts the Astromesh link on a background thread unless it is up or starting. A failed
     /// link is retried by the next agent pane.
     fn ensure_link(&mut self) {
-        if matches!(self.link, Link::Starting(_) | Link::Ready(_)) {
+        if matches!(self.link, Link::Starting(..) | Link::Ready(_)) {
             return;
         }
         let (tx, rx) = mpsc::channel();
         let project = self.project.clone();
         let cfg = self.session.astromesh.clone();
+        let kill = KillSwitch::default();
+        let armed = kill.clone();
         let started = std::thread::Builder::new()
             .name("orrery-astromesh".into())
             .spawn(move || {
-                let up = link_up(&project, &cfg)
+                let up = link_up(&project, &cfg, &armed)
                     .map_err(|e| format!("could not start Astromesh: {e:#}"));
                 // If Orrery quit meanwhile, dropping the link here stops what it started.
                 let _ = tx.send(up);
             });
         self.link = match started {
-            Ok(_) => Link::Starting(rx),
+            Ok(_) => Link::Starting(rx, kill),
             Err(e) => Link::Failed(format!("could not start Astromesh: {e}")),
         };
     }
@@ -481,7 +506,7 @@ impl Runtime {
             return Chat::Failed("this agent pane names no agent (`agent` in session.toml)".into());
         };
         match &self.link {
-            Link::Off | Link::Starting(_) => Chat::Waiting,
+            Link::Off | Link::Starting(..) => Chat::Waiting,
             Link::Failed(e) => Chat::Failed(e.clone()),
             Link::Ready(l) if !l.agents.contains(agent) => Chat::Failed(format!(
                 "agent {agent} is not registered with Astromesh; available: {}",
@@ -504,7 +529,7 @@ impl Runtime {
     /// Takes the link once its start finished and opens the agent panes waiting for it.
     /// Returns whether anything changed.
     fn poll_link(&mut self) -> bool {
-        let Link::Starting(rx) = &self.link else {
+        let Link::Starting(rx, _) = &self.link else {
             return false;
         };
         let up = match rx.try_recv() {
@@ -560,22 +585,35 @@ impl Runtime {
         changed
     }
 
-    /// Hands a key to agent pane `id`. Returns `false` when `id` is not an agent pane.
-    fn agent_key(&mut self, id: PaneId, key: event::KeyEvent) -> bool {
-        match self.entries.get_mut(&id).map(|e| &mut e.slot) {
-            Some(Slot::Agent { chat, .. }) => {
-                if let Chat::Open(p) = chat {
-                    p.key(key);
-                }
-                true
-            }
-            _ => false,
+    fn is_agent(&self, id: PaneId) -> bool {
+        matches!(
+            self.entries.get(&id).map(|e| &e.slot),
+            Some(Slot::Agent { .. })
+        )
+    }
+
+    /// Hands one batch's keys to agent pane `id` (dropped while its chat is not open).
+    fn agent_keys(&mut self, id: PaneId, keys: &[event::KeyEvent]) {
+        if let Some(Entry {
+            slot:
+                Slot::Agent {
+                    chat: Chat::Open(p),
+                    ..
+                },
+            ..
+        }) = self.entries.get_mut(&id)
+        {
+            p.keys(keys);
         }
     }
 
     /// Stops what the link started: the pane requests go with the MCP server and the runtime.
+    /// A runtime still starting is killed now: its thread may never get to drop it.
     fn unlink(&mut self) {
         self.pane_requests = None;
+        if let Link::Starting(_, kill) = &self.link {
+            kill.kill();
+        }
         self.link = Link::Off;
     }
 
@@ -651,9 +689,12 @@ impl Runtime {
     }
 
     /// Writes the batch's pending sends, one write per pane.
-    fn flush(&mut self, pending: &mut Vec<(PaneId, Vec<u8>)>) {
-        for typed in coalesce(std::mem::take(pending)) {
+    fn flush(&mut self, pending: &mut Batch) {
+        for typed in coalesce(std::mem::take(&mut pending.sends)) {
             self.send(typed);
+        }
+        for (id, keys) in group_keys(std::mem::take(&mut pending.agent_keys)) {
+            self.agent_keys(id, &keys);
         }
     }
 
@@ -749,6 +790,19 @@ impl PaneHost for Runtime {
     fn write(&mut self, id: PaneId, bytes: &[u8]) -> std::result::Result<(), String> {
         let e = self.entries.get_mut(&id).ok_or("no such pane")?;
         e.type_in(bytes).map_err(|err| format!("{err:#}"))
+    }
+
+    /// An agent pane gets the text as one message from an agent; other panes have it typed.
+    fn send_text(&mut self, id: PaneId, text: &str) -> std::result::Result<(), String> {
+        let e = self.entries.get_mut(&id).ok_or("no such pane")?;
+        match &mut e.slot {
+            Slot::Agent {
+                chat: Chat::Open(p),
+                ..
+            } => p.type_from_agent(text),
+            Slot::Agent { .. } => Err(format!("agent pane {id} is not connected")),
+            _ => PaneHost::write(self, id, &typed_bytes(text)),
+        }
     }
 
     /// Opens the pane at the end of the active tab, keeping the user's focus where it was. An
@@ -880,7 +934,7 @@ fn event_loop(
         // Wait briefly for input, then take everything already queued without waiting. What is
         // typed in the batch is written per pane at the end of it, or before any other action.
         let mut timeout = POLL;
-        let mut pending: Vec<(PaneId, Vec<u8>)> = Vec::new();
+        let mut pending = Batch::default();
         while event::poll(timeout).context("polling terminal input")? {
             timeout = Duration::ZERO;
             match event::read().context("reading terminal input")? {
@@ -890,8 +944,10 @@ fn event_loop(
                     for action in rt.app.handle_key(key, &lookup) {
                         if let Action::Send(id, bytes) = action {
                             // An agent pane takes the key itself, not its bytes.
-                            if !rt.agent_key(id, key) {
-                                pending.push((id, bytes));
+                            if rt.is_agent(id) {
+                                pending.agent_keys.push((id, key));
+                            } else {
+                                pending.sends.push((id, bytes));
                             }
                             continue;
                         }
@@ -965,7 +1021,7 @@ mod tests {
         rt.spawn(0, spec(PaneKind::Shell));
         // A start the test controls, instead of a real runtime.
         let (up, starting) = mpsc::channel();
-        rt.link = Link::Starting(starting);
+        rt.link = Link::Starting(starting, KillSwitch::default());
         rt.apply(Action::SpawnAgent {
             tab: 0,
             agent: "orrery-coder".into(),
@@ -975,9 +1031,8 @@ mod tests {
         assert_eq!(rt.states()[&2], PaneState::Running);
         assert!(!rt.poll_link(), "still starting");
         // Keys reach the agent pane, never the shell next to it.
-        let a = event::KeyEvent::from(event::KeyCode::Char('a'));
-        assert!(rt.agent_key(2, a));
-        assert!(!rt.agent_key(1, a));
+        assert!(rt.is_agent(2));
+        assert!(!rt.is_agent(1));
 
         up.send(Err("could not start Astromesh: uvx not found".into()))
             .unwrap();
@@ -998,6 +1053,85 @@ mod tests {
         let listed = rt.panes();
         assert_eq!(listed[1].kind, PaneKind::Agent);
         assert_eq!(listed[1].label, "orrery-coder");
+        let err = PaneHost::send_text(&mut rt, 2, "hi\n").unwrap_err();
+        assert!(err.contains("not connected"), "{err}");
+    }
+
+    #[test]
+    fn session_ids_differ_even_in_the_same_second() {
+        let (a, b) = (session_id(2), session_id(2));
+        assert!(a.starts_with("orrery-2-"), "{a}");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn agent_keys_group_per_pane_in_order() {
+        let k = |c| event::KeyEvent::from(event::KeyCode::Char(c));
+        let keys = vec![(2, k('y')), (3, k('a')), (2, k('e'))];
+        assert_eq!(
+            group_keys(keys),
+            vec![(2, vec![k('y'), k('e')]), (3, vec![k('a')])]
+        );
+    }
+
+    /// Quitting while the runtime is still starting kills its whole process group, although the
+    /// starting thread never hands the runtime over to be dropped.
+    #[cfg(unix)]
+    #[test]
+    fn unlink_while_starting_kills_the_runtime_group() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        let alive = |pgid: u32| {
+            Command::new("kill")
+                .args(["-0", "--", &format!("-{pgid}")])
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        // A runtime that never answers, with a child of its own.
+        let uvx = bin.path().join("uvx");
+        std::fs::write(&uvx, "#!/bin/sh\nsleep 300 &\nsleep 300\n").unwrap();
+        std::fs::set_permissions(&uvx, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (mut rt, _events) = headless(dir.path());
+        let kill = KillSwitch::default();
+        let (tx, rx) = mpsc::channel();
+        let armed = kill.clone();
+        let project = dir.path().to_path_buf();
+        let path = bin.path().as_os_str().to_owned();
+        std::thread::spawn(move || {
+            let cfg = AstromeshConfig::default();
+            let up = crate::runtime::connect_watched_in(&cfg, &project, None, &path, &armed);
+            let _ = tx.send(Err(match up {
+                Ok(_) => "the fake runtime answered".to_string(),
+                Err(e) => format!("{e:#}"),
+            }));
+        });
+        rt.link = Link::Starting(rx, kill.clone());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let pgid = loop {
+            if let Some(pgid) = kill.armed() {
+                break pgid;
+            }
+            assert!(Instant::now() < deadline, "the fake runtime never started");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(alive(pgid), "the fake runtime is running");
+
+        rt.unlink();
+        assert!(matches!(rt.link, Link::Off));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(pgid) {
+            assert!(
+                Instant::now() < deadline,
+                "process group {pgid} survived unlink"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[test]

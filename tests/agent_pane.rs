@@ -214,6 +214,20 @@ fn agent_pane_against_fake_ws() {
     );
 }
 
+/// The session id of a coder handshake, checked to be `orrery-2-<secs>-<8 hex>`.
+fn session_of(uri: &str) -> String {
+    let id = uri
+        .strip_prefix("/v1/ws/agent/orrery-coder?session_id=orrery-2-")
+        .unwrap_or_else(|| panic!("unexpected handshake {uri}"));
+    let (secs, suffix) = id.split_once('-').unwrap();
+    assert!(secs.parse::<u64>().is_ok(), "{uri}");
+    assert!(
+        suffix.len() == 8 && suffix.chars().all(|c| c.is_ascii_hexdigit()),
+        "{uri}"
+    );
+    id.to_string()
+}
+
 /// Waits for `pred` on the screen of the `orrery` binary running in `pane`.
 fn wait_screen(pane: &Pane, what: &str, pred: impl Fn(&str) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -262,13 +276,10 @@ fn e2e_agent_pane_chats_and_confirms_through_orrery() {
 
     keys(&mut pane, &["\x07", "n", "4", "1"]);
     wait_screen(&pane, "the coder pane", |s| s.contains("orrery-coder"));
-    match seen.recv_timeout(Duration::from_secs(20)).unwrap() {
-        Seen::Uri(uri) => assert!(
-            uri.starts_with("/v1/ws/agent/orrery-coder?session_id=orrery-2-"),
-            "{uri}"
-        ),
+    let first_session = match seen.recv_timeout(Duration::from_secs(20)).unwrap() {
+        Seen::Uri(uri) => session_of(&uri),
         Seen::Message(m) => panic!("expected the handshake first, got {m}"),
-    }
+    };
     keys(&mut pane, &["h", "o", "l", "a", "\r"]);
     let first = message(&seen);
     assert_eq!(
@@ -317,7 +328,7 @@ fn e2e_agent_pane_chats_and_confirms_through_orrery() {
     let (tx, _exits) = mpsc::channel();
     let pane = Pane::spawn(1, shell, &launch, 30, 120, tx).unwrap();
     match seen.recv_timeout(Duration::from_secs(20)).unwrap() {
-        Seen::Uri(uri) => assert!(uri.contains("orrery-coder?session_id=orrery-2-"), "{uri}"),
+        Seen::Uri(uri) => assert_ne!(session_of(&uri), first_session, "a new session"),
         Seen::Message(m) => panic!("expected a new handshake, got {m}"),
     }
     wait_screen(&pane, "the restored coder pane", |s| {

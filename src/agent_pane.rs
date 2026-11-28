@@ -26,6 +26,8 @@ use crate::runtime::Runtime;
 const READ_SLICE: Duration = Duration::from_millis(50);
 /// How long connecting and the WebSocket handshake may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one write may stall before the connection counts as failed.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One entry of the transcript.
 #[derive(Debug, Clone, PartialEq)]
@@ -247,6 +249,24 @@ impl AgentPane {
     /// A key typed by the person. Enter sends the input line; with a call waiting and nothing
     /// typed yet, `y` confirms it ("si") and `n` declines it ("no").
     pub fn key(&mut self, key: KeyEvent) {
+        self.key_as(key, key.kind == KeyEventKind::Press);
+    }
+
+    /// The keys of one input batch. Only a lone key press may confirm or decline: a `y` that is
+    /// part of a burst (a paste, fast typing) is just text.
+    pub fn keys(&mut self, keys: &[KeyEvent]) {
+        match keys {
+            [key] => self.key(*key),
+            _ => {
+                for key in keys {
+                    self.key_as(*key, false);
+                }
+            }
+        }
+    }
+
+    /// Handles `key`; `may_answer` allows the y/n shortcuts.
+    fn key_as(&mut self, key: KeyEvent, may_answer: bool) {
         if key.kind == KeyEventKind::Release {
             return;
         }
@@ -255,7 +275,10 @@ impl AgentPane {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
             KeyCode::Char(c @ ('y' | 'Y' | 'n' | 'N'))
-                if plain && self.input.is_empty() && self.transcript.pending.is_some() =>
+                if may_answer
+                    && plain
+                    && self.input.is_empty()
+                    && self.transcript.pending.is_some() =>
             {
                 let answer = if c.eq_ignore_ascii_case(&'y') {
                     "si"
@@ -392,6 +415,8 @@ fn connect(url: &str) -> Result<WebSocket<TcpStream>> {
     let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
         .with_context(|| format!("connecting to {authority}"))?;
     stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+    // A stalled peer must not hang the pane's thread on a send.
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let (ws, _) = tungstenite::client(url, stream).map_err(|e| anyhow!("{e}"))?;
     ws.get_ref().set_read_timeout(Some(READ_SLICE))?;
     Ok(ws)
@@ -645,6 +670,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn y_in_a_burst_or_repeated_does_not_answer() {
+        let mut f = fake();
+        f.event(done_pending());
+        // A paste or fast typing that starts with y is text.
+        f.pane.keys(&[key('y'), key('e'), key('s')]);
+        assert_eq!(f.pane.input(), "yes");
+        assert!(f.sent.try_recv().is_err());
+        assert!(f.pane.transcript().pending.is_some());
+        f.pane.input.clear();
+        // A held key repeats: never an answer.
+        let mut held = key('n');
+        held.kind = KeyEventKind::Repeat;
+        f.pane.keys(&[held]);
+        assert_eq!(f.pane.input(), "n");
+        assert!(f.sent.try_recv().is_err());
+        f.pane.input.clear();
+        // A lone press still answers.
+        f.pane.keys(&[key('n')]);
+        assert_eq!(f.sent_json()["query"], "no");
+    }
+
+    #[test]
     fn y_without_pending_is_typed() {
         let mut f = fake();
         f.pane.key(key('y'));
@@ -664,7 +711,7 @@ pub(crate) mod tests {
     fn agent_typed_text_is_sent_as_agente_and_cannot_confirm() {
         let mut f = fake();
         f.event(done_pending());
-        f.pane.type_from_agent("si\r").unwrap();
+        f.pane.type_from_agent("si\n").unwrap();
         let sent = f.sent_json();
         assert_eq!(
             (sent["query"].as_str(), sent["origen"].as_str()),

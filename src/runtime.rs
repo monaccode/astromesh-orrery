@@ -10,6 +10,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -76,12 +77,52 @@ impl Drop for Runtime {
     }
 }
 
+/// Stops a runtime Orrery is still starting, from another thread: filled as soon as the
+/// process is spawned, so it can be killed before [`Runtime`] exists to be dropped.
+#[derive(Clone, Default)]
+pub struct KillSwitch(Arc<Mutex<Option<u32>>>);
+
+impl KillSwitch {
+    /// Kills the started runtime's process tree, if one was spawned. Unix: `SIGKILL` to its
+    /// process group. Windows: nothing to do, the job object (`KILL_ON_JOB_CLOSE`) ends the tree
+    /// when Orrery's process exits or the starting thread drops it.
+    pub fn kill(&self) {
+        let group = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        #[cfg(unix)]
+        if let Some(pgid) = group {
+            crate::mcp::workspace::kill_group(pgid);
+        }
+        #[cfg(windows)]
+        let _ = group;
+    }
+
+    /// The process group the switch would kill.
+    #[cfg(unix)]
+    pub fn armed(&self) -> Option<u32> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(unix)]
+    fn arm(&self, pgid: u32) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(pgid);
+    }
+}
+
 impl Runtime {
     /// Uses `cfg.url` (or `ASTROMESH_URL`) when set; otherwise starts the runtime with `uvx`.
     pub fn connect(cfg: &AstromeshConfig, project: &Path) -> Result<Runtime> {
+        Runtime::connect_watched(cfg, project, &KillSwitch::default())
+    }
+
+    /// [`Runtime::connect`], arming `kill` the moment a runtime process is started.
+    pub fn connect_watched(
+        cfg: &AstromeshConfig,
+        project: &Path,
+        kill: &KillSwitch,
+    ) -> Result<Runtime> {
         let env_url = std::env::var("ASTROMESH_URL").ok();
         let path = std::env::var_os("PATH").unwrap_or_default();
-        connect_in(cfg, project, env_url, &path)
+        connect_watched_in(cfg, project, env_url, &path, kill)
     }
 
     /// Registers and deploys the bundled agents; returns their names. Each manifest is POSTed,
@@ -152,11 +193,22 @@ fn answers(probe: &ureq::Agent, base_url: &str) -> bool {
         .is_ok_and(|r| r.status().as_u16() == 200)
 }
 
+#[cfg(test)]
 fn connect_in(
     cfg: &AstromeshConfig,
     project: &Path,
     env_url: Option<String>,
     path: &OsStr,
+) -> Result<Runtime> {
+    connect_watched_in(cfg, project, env_url, path, &KillSwitch::default())
+}
+
+pub(crate) fn connect_watched_in(
+    cfg: &AstromeshConfig,
+    project: &Path,
+    env_url: Option<String>,
+    path: &OsStr,
+    kill: &KillSwitch,
 ) -> Result<Runtime> {
     let given = cfg.url.clone().or(env_url).filter(|u| !u.trim().is_empty());
     if let Some(url) = given {
@@ -170,11 +222,16 @@ fn connect_in(
             child: None,
         });
     }
-    start(cfg, project, path)
+    start(cfg, project, path, kill)
 }
 
 /// Starts `uvx --from <core> uvicorn astromesh.api.main:app` on a free port and waits for it.
-fn start(cfg: &AstromeshConfig, project: &Path, path: &OsStr) -> Result<Runtime> {
+fn start(
+    cfg: &AstromeshConfig,
+    project: &Path,
+    path: &OsStr,
+    kill: &KillSwitch,
+) -> Result<Runtime> {
     let uvx = resolve_command_in("uvx", path, project).map_err(|_| {
         anyhow!(
             "uvx not found on PATH: Orrery starts the Astromesh runtime with uv \
@@ -209,6 +266,10 @@ fn start(cfg: &AstromeshConfig, project: &Path, path: &OsStr) -> Result<Runtime>
         .spawn()
         .with_context(|| format!("starting {}", uvx.display()))?;
     let tree = ProcessTree::adopt(&child);
+    #[cfg(unix)]
+    kill.arm(tree.group());
+    #[cfg(windows)]
+    let _ = kill;
     let mut runtime = Runtime {
         base_url: format!("http://127.0.0.1:{port}"),
         http: http_agent(Duration::from_secs(30)),

@@ -95,6 +95,11 @@ pub trait PaneHost {
     fn screen_text(&self, id: PaneId) -> Option<String>;
     /// Writes bytes to a live pane as typed.
     fn write(&mut self, id: PaneId, bytes: &[u8]) -> Result<(), String>;
+    /// Delivers `send_to_pane` text (newlines as `\n`). By default it is typed, each newline as
+    /// Enter; a pane that takes text rather than keys (an agent pane) overrides this.
+    fn send_text(&mut self, id: PaneId, text: &str) -> Result<(), String> {
+        self.write(id, &typed_bytes(text))
+    }
     /// Starts a new pane of `kind` (chatting with `agent`, for kind agent) and returns its id.
     fn spawn(&mut self, kind: PaneKind, agent: Option<String>) -> Result<PaneId, String>;
 
@@ -205,9 +210,8 @@ fn answer(host: &mut dyn PaneHost, op: PaneOp) -> Result<Value, String> {
             if let PaneState::Exited(_) = pane.state {
                 return Err(format!("pane {id} has exited"));
             }
-            let bytes = typed_bytes(&text);
-            host.write(id, &bytes)?;
-            Ok(json!({ "sent": bytes.len() }))
+            host.send_text(id, &text)?;
+            Ok(json!({ "sent": typed_bytes(&text).len() }))
         }
         PaneOp::Spawn { kind, agent } => Ok(json!({ "id": host.spawn(kind, agent)? })),
         PaneOp::Wait { .. } => Err("internal: waits are parked, not answered".into()),
@@ -283,7 +287,7 @@ fn kind_name(kind: &PaneKind) -> &'static str {
 }
 
 /// `text` as typed keys: each newline (`\n` or `\r\n`) becomes Enter (`\r`).
-fn typed_bytes(text: &str) -> Vec<u8> {
+pub fn typed_bytes(text: &str) -> Vec<u8> {
     text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
 }
 
@@ -326,7 +330,8 @@ pub fn catalog() -> Vec<ToolInfo> {
         ToolInfo {
             name: "spawn_pane",
             description: "Open a new pane at the end of the active tab and return {id}. `kind` \
-                          is claude, codex, shell or agent; kind agent needs `agent`, the name                           of an Astromesh agent registered by Orrery (e.g. orrery-reviewer).",
+                          is claude, codex, shell or agent; kind agent needs `agent`, the name \
+                          of an Astromesh agent registered by Orrery (e.g. orrery-reviewer).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
