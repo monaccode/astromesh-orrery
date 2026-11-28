@@ -2,6 +2,8 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use orrery::mcp::panes::{PaneHost, PaneInfo, PaneRequest, PaneService};
 use orrery::mcp::{McpServer, PaneBridge};
@@ -166,19 +168,16 @@ impl PaneHost for EmptyHost {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pane_tools_are_served_only_with_a_bridge() {
     let (tx, rx) = std::sync::mpsc::channel::<PaneRequest>();
-    let fake_loop = std::thread::spawn(move || {
-        let mut service = PaneService::default();
-        loop {
-            service.serve(&mut EmptyHost, &rx);
-            if service.pending() == 0
-                && matches!(
-                    rx.try_recv(),
-                    Err(std::sync::mpsc::TryRecvError::Disconnected)
-                )
-            {
-                return;
+    let stop = Arc::new(AtomicBool::new(false));
+    let fake_loop = std::thread::spawn({
+        let stop = Arc::clone(&stop);
+        move || {
+            let mut service = PaneService::default();
+            // Only `serve` takes from `rx`, so no request is ever dropped unanswered.
+            while !stop.load(Ordering::SeqCst) {
+                service.serve(&mut EmptyHost, &rx);
+                std::thread::sleep(std::time::Duration::from_millis(16));
             }
-            std::thread::sleep(std::time::Duration::from_millis(16));
         }
     });
     let dir = tempfile::tempdir().unwrap();
@@ -223,6 +222,7 @@ async fn pane_tools_are_served_only_with_a_bridge() {
     client.cancel().await.unwrap();
     tokio::task::spawn_blocking(move || {
         drop(server);
+        stop.store(true, Ordering::SeqCst);
         fake_loop.join().unwrap();
     })
     .await

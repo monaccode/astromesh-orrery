@@ -24,6 +24,8 @@
   `send_to_pane` y `spawn_pane` son de escritura. `McpServer::start(root, panes)` las lista y sirve
   solo con un `PaneBridge`; el loop las contesta en cada tick sin bloquearse: las esperas quedan
   pendientes y se re-chequean hasta que coinciden, el panel sale o se cierra, o vence el timeout.
+  Cada llamada tiene plazo (5 s, o el timeout de la espera + 2 s) y si el loop no contesta vuelve
+  "Orrery did not answer in time"; las regex de `wait_pane` compilan con un tope de 1 MiB.
 
 ## [0.0.1] - 2026-11-27
 

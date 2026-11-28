@@ -5,10 +5,10 @@
 //! call never blocks: a `wait_pane` is parked in a pending list and re-checked on every tick until
 //! it matches, its pane exits or closes, or it times out.
 
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use rmcp::model::JsonObject;
 use serde_json::{Value, json};
 
@@ -23,6 +23,12 @@ pub const DEFAULT_READ_LINES: usize = 60;
 pub const DEFAULT_WAIT_MS: u64 = 120_000;
 /// Longest `wait_pane` timeout; larger requests are lowered to it.
 pub const MAX_WAIT_MS: u64 = 600_000;
+/// How long a tool call waits for the loop to answer anything but a wait.
+pub const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long past its own timeout a `wait_pane` call waits for the loop's answer.
+pub const WAIT_REPLY_GRACE: Duration = Duration::from_secs(2);
+/// Compiled size limit for `wait_pane` regexes.
+const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
 /// What a pane tool asks the event loop to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -225,7 +231,10 @@ fn wait_condition(host: &dyn PaneHost, id: PaneId, until: WaitUntil) -> Result<C
 }
 
 fn compile(pattern: &str) -> Result<Regex, String> {
-    Regex::new(pattern).map_err(|e| format!("invalid regex: {e}"))
+    RegexBuilder::new(pattern)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|e| format!("invalid regex: {e}"))
 }
 
 impl PendingWait {
@@ -376,14 +385,33 @@ pub fn is_pane_tool(name: &str) -> bool {
 /// Runs pane tool `name`: parses its arguments, asks the loop and waits for the answer. Blocks
 /// the calling thread (the MCP server calls it from `spawn_blocking`).
 pub fn call(bridge: &PaneBridge, name: &str, args: &JsonObject) -> Result<String, String> {
+    call_within(bridge, name, args, REPLY_TIMEOUT)
+}
+
+/// [`call`] with `reply_timeout` for every op but a wait, which gets its own timeout plus
+/// [`WAIT_REPLY_GRACE`].
+fn call_within(
+    bridge: &PaneBridge,
+    name: &str,
+    args: &JsonObject,
+    reply_timeout: Duration,
+) -> Result<String, String> {
     let op = parse_op(name, args)?;
+    let deadline = match &op {
+        PaneOp::Wait { timeout_ms, .. } => Duration::from_millis(*timeout_ms) + WAIT_REPLY_GRACE,
+        _ => reply_timeout,
+    };
     let (reply, answer) = channel();
     bridge
         .0
         .send(PaneRequest { op, reply })
         .map_err(|_| LOOP_GONE.to_string())?;
     // The loop drops a request's sender only by answering it or by ending.
-    match answer.recv().map_err(|_| LOOP_GONE.to_string())? {
+    let value = answer.recv_timeout(deadline).map_err(|e| match e {
+        RecvTimeoutError::Timeout => "Orrery did not answer in time".to_string(),
+        RecvTimeoutError::Disconnected => LOOP_GONE.to_string(),
+    })?;
+    match value {
         Value::Object(o) if o.len() == 1 && o.contains_key("error") => Err(o["error"]
             .as_str()
             .unwrap_or("pane tool failed")
@@ -465,7 +493,7 @@ fn parse_until(until: Option<&Value>) -> Result<WaitUntil, String> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::sync::mpsc::TryRecvError;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
 
@@ -539,7 +567,8 @@ mod tests {
     /// A fake event loop on its own thread: serves the bridge every 5 ms, like the real tick.
     struct FakeLoop {
         host: Arc<Mutex<FakeHost>>,
-        bridge: Option<PaneBridge>,
+        bridge: PaneBridge,
+        stop: Arc<AtomicBool>,
         thread: Option<thread::JoinHandle<()>>,
     }
 
@@ -547,20 +576,17 @@ mod tests {
         fn start(host: FakeHost) -> FakeLoop {
             let host = Arc::new(Mutex::new(host));
             let (tx, rx) = channel::<PaneRequest>();
+            let stop = Arc::new(AtomicBool::new(false));
             let thread = thread::spawn({
                 let host = Arc::clone(&host);
+                let stop = Arc::clone(&stop);
                 move || {
                     let mut service = PaneService::default();
-                    loop {
+                    // Only `serve` takes from `rx`, so no request is ever dropped unanswered.
+                    while !stop.load(Ordering::SeqCst) {
                         {
                             let mut h = host.lock().unwrap();
                             service.serve(&mut *h, &rx);
-                        }
-                        // Stop once every bridge is gone and nothing is pending.
-                        if service.pending() == 0
-                            && matches!(rx.try_recv(), Err(TryRecvError::Disconnected))
-                        {
-                            return;
                         }
                         thread::sleep(Duration::from_millis(5));
                     }
@@ -568,13 +594,14 @@ mod tests {
             });
             FakeLoop {
                 host,
-                bridge: Some(PaneBridge(tx)),
+                bridge: PaneBridge(tx),
+                stop,
                 thread: Some(thread),
             }
         }
 
         fn bridge(&self) -> PaneBridge {
-            self.bridge.clone().unwrap()
+            self.bridge.clone()
         }
 
         fn with<R>(&self, f: impl FnOnce(&mut FakeHost) -> R) -> R {
@@ -584,7 +611,7 @@ mod tests {
 
     impl Drop for FakeLoop {
         fn drop(&mut self) {
-            self.bridge = None;
+            self.stop.store(true, Ordering::SeqCst);
             if let Some(t) = self.thread.take() {
                 let _ = t.join();
             }
@@ -881,6 +908,45 @@ mod tests {
         let err = call(&PaneBridge(tx), "list_panes", &JsonObject::new()).unwrap_err();
         assert!(err.contains("not running"), "{err}");
         t.join().unwrap();
+    }
+
+    #[test]
+    fn call_times_out_when_loop_never_serves() {
+        // The receiver stays alive but nobody serves it.
+        let (tx, _rx) = channel::<PaneRequest>();
+        let bridge = PaneBridge(tx);
+        let started = Instant::now();
+        let err = call_within(
+            &bridge,
+            "list_panes",
+            &JsonObject::new(),
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        assert_eq!(err, "Orrery did not answer in time");
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(150) && took < Duration::from_secs(2),
+            "{took:?}"
+        );
+        // A wait gets its own timeout plus the grace, not the short reply bound.
+        let started = Instant::now();
+        let err = call_within(
+            &bridge,
+            "wait_pane",
+            &args(json!({"id": 1, "until": {"exit": true}, "timeout_ms": 1})),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(err, "Orrery did not answer in time");
+        assert!(started.elapsed() >= WAIT_REPLY_GRACE);
+    }
+
+    #[test]
+    fn regex_size_is_limited() {
+        let err = compile(r"\w{1000}\w{1000}\w{1000}").unwrap_err();
+        assert!(err.contains("invalid regex"), "{err}");
+        assert!(compile(r"tests? passed: \d+").is_ok());
     }
 
     #[test]
