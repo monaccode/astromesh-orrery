@@ -8,7 +8,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
-use crate::agent_pane::{AgentPane, Line as ChatLine, full_view_lines, line_text};
+use crate::agent_pane::{AgentPane, Line as ChatLine, clip, line_text, wrap};
 use crate::app::{App, Mode};
 use crate::detect::PaneState;
 use crate::layout::{inner, pane_rects};
@@ -159,29 +159,44 @@ fn draw_panes(f: &mut Frame, app: &App, views: &[PaneView], body: Rect) {
     }
 }
 
-/// The pending call of `pane`, whole and pretty-printed, over `area`, when its full view is open.
+/// The pending call of `pane`, whole and pretty-printed, over `area`, when its full view is open:
+/// the rows in view and, on the last line, a footer saying whether `y` confirms yet.
 fn draw_full_view(f: &mut Frame, pane: &AgentPane, area: Rect) {
-    let Some((call, scroll)) = pane.full_view() else {
+    if !pane.full_view_open() {
+        return;
+    }
+    let content = inner(area);
+    let body = content.height.saturating_sub(1);
+    let Some(frame) = pane.full_view_frame(content.width, body) else {
         return;
     };
     f.render_widget(Clear, area);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::new().fg(AMBER))
-        .title(format!(
-            " confirm {}? · y confirms · n / Esc declines · ↑↓ PgUp PgDn scroll ",
-            call.tool
+        .title(clip(
+            &format!(" confirm {}? ", frame.tool),
+            usize::from(area.width.saturating_sub(2)),
         ));
     f.render_widget(block, area);
-    let content = inner(area);
-    let rows: Vec<(String, Style)> = full_view_lines(call)
-        .iter()
-        .skip(scroll)
-        .flat_map(|l| wrap(l, content.width))
-        .take(usize::from(content.height))
-        .map(|r| (r, Style::new()))
-        .collect();
-    draw_rows(f, rows, content);
+    if content.height == 0 {
+        return;
+    }
+    let rows = frame.rows.into_iter().map(|r| (r, Style::new())).collect();
+    draw_rows(
+        f,
+        rows,
+        Rect::new(content.x, content.y, content.width, body),
+    );
+    let footer = Style::new()
+        .fg(Color::Black)
+        .bg(AMBER)
+        .add_modifier(Modifier::BOLD);
+    draw_rows(
+        f,
+        vec![(clip(frame.footer, usize::from(content.width)), footer)],
+        Rect::new(content.x, content.y + body, content.width, 1),
+    );
 }
 
 fn draw_status_bar(f: &mut Frame, app: &App, views: &[PaneView], area: Rect) {
@@ -214,16 +229,6 @@ fn draw_status_bar(f: &mut Frame, app: &App, views: &[PaneView], area: Rect) {
             f.render_widget(Paragraph::new(text).style(warn), r);
         }
     }
-}
-
-/// Splits `text` into rows of at most `width` characters (one empty row for empty text).
-fn wrap(text: &str, width: u16) -> Vec<String> {
-    let width = usize::from(width.max(1));
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
-        return vec![String::new()];
-    }
-    chars.chunks(width).map(|c| c.iter().collect()).collect()
 }
 
 /// The last `height` rows.
@@ -279,7 +284,7 @@ fn draw_agent(f: &mut Frame, pane: &AgentPane, area: Rect, focused: bool) {
         let rows = std::iter::once((block.bar, bar_style))
             .chain(block.rows.into_iter().map(|r| (r, Style::new().fg(AMBER))))
             .take(usize::from(shown))
-            .map(|(text, style)| (text.chars().take(width).collect(), style))
+            .map(|(text, style)| (clip(&text, width), style))
             .collect();
         draw_rows(f, rows, Rect::new(area.x, top, area.width, shown));
     }
@@ -493,16 +498,24 @@ mod tests {
         }];
         let buf = render(&app(&[1]), &views);
         let all = (0..14).map(|y| row(&buf, y)).collect::<Vec<_>>().join("\n");
-        assert!(
-            row(&buf, 1).contains("confirm run_command? · y confirms"),
-            "{all}"
-        );
+        assert!(row(&buf, 1).contains(" confirm run_command? "), "{all}");
         assert!(
             row(&buf, 3).contains(r#""command": "cargo test xx"#),
             "{all}"
         );
         // The pretty-printed call wraps over the rows below.
         assert!(row(&buf, 4).contains("xxxxxxxx"), "{all}");
+        // The end is far below: the footer says y does not confirm yet, and it does not.
+        assert!(
+            row(&buf, 11).contains(crate::agent_pane::SCROLL_TO_END),
+            "{all}"
+        );
+        f.pane
+            .key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(
+            f.sent.try_recv().is_err(),
+            "y confirmed from the top of the view"
+        );
     }
 
     #[test]

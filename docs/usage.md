@@ -158,8 +158,11 @@ request. Without a pending call, `y` and `n` are typed normally.
 A value too long for its row is cut to its head and tail with `[N chars hidden]` in between. Then,
 or when the rows do not fit in the pane, the bar says `call too long to show — press v to view, n
 to decline` and a lone `y` does nothing: you cannot confirm what you could not see. `v` opens the
-call, pretty-printed and whole, over the tab; scroll it with the arrows, PgUp/PgDn, Home and End,
-press `y` to confirm or `n`/Esc to decline.
+call, pretty-printed and whole, over the tab; scroll it with the arrows, PgUp/PgDn, Home and End.
+`n`/Esc decline at any time; `y` confirms only once the end of the call has been on screen (until
+then the footer says `scroll to the end to confirm (y)` and `y` scrolls a page). Widths are
+measured in terminal columns, and bidi controls and zero-width characters are shown as
+`\u{XXXX}`, so what you read is what runs.
 
 ### Bundled agents
 

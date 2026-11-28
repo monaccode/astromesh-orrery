@@ -462,7 +462,8 @@ fn shell(command: &str) -> Command {
 }
 
 /// What [`ProcessTree::contained`] being `false` means, for the warning that reports it.
-pub(crate) const UNCONTAINED: &str = "could not put the process in a Windows job object:      what it starts may outlive a timeout or Orrery itself";
+pub(crate) const UNCONTAINED: &str = "could not put the process in a Windows job object: \
+     what it starts may outlive a timeout or Orrery itself";
 
 /// The command's process and everything it starts.
 ///
@@ -776,6 +777,15 @@ mod tests {
         fs::write(root.join("c.txt"), "short needle\n").unwrap();
         let out = grep(&root, "needle", Some("c.txt"), None).unwrap();
         assert_eq!(out, "c.txt:1: short needle");
+    }
+
+    #[test]
+    fn uncontained_warning_reads_as_one_sentence() {
+        assert_eq!(
+            UNCONTAINED,
+            "could not put the process in a Windows job object: what it starts may outlive a \
+             timeout or Orrery itself"
+        );
     }
 
     #[test]

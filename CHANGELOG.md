@@ -97,6 +97,13 @@
   view, n to decline`. `v` abre la llamada completa (JSON indentado, con scroll) sobre la pestaña,
   donde `y` confirma y `n`/Esc rechazan. Antes la barra recortaba la llamada al ancho del panel y una
   `y` confirmaba lo que no se veía.
+- La vista completa de una llamada pendiente se desplaza por filas ya envueltas (antes por líneas
+  JSON, y el final de un valor largo nunca se alcanzaba) y `y` confirma solo después de que la
+  última fila se dibujó; hasta entonces el pie dice `scroll to the end to confirm (y)` y `y` avanza
+  una página. Los anchos de la barra, las filas y el envoltorio se miden en columnas de terminal
+  (`unicode-width`), y una fila recortada (también por la tool o la clave) impide confirmar con `y`.
+  Los controles bidi (U+202A–202E, U+2066–2069) y los de ancho cero (U+200B–200D, U+FEFF) se
+  muestran como `\u{XXXX}`. El aviso de `run_command` sin job object ya no lleva espacios de más.
 
 ## [0.0.1] - 2026-11-27
 
