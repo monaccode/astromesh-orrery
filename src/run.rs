@@ -26,6 +26,7 @@ use crate::RunOptions;
 use crate::app::{Action, App, parse_leader};
 use crate::detect::{Activity, PaneState, pane_state};
 use crate::layout::{inner, pane_rects};
+use crate::mcp::panes::{PaneHost, PaneInfo, PaneRequest, PaneService};
 use crate::pane::{Pane, PaneEvent, PaneId, Term};
 use crate::session::{PaneKind, PaneSpec, Session, Split, Tab, launch_for};
 use crate::ui::{PaneView, draw};
@@ -125,6 +126,24 @@ impl Entry {
                 now,
                 idle_ms,
             ),
+        }
+    }
+
+    /// Writes `bytes` to a live pane as typed input.
+    fn type_in(&mut self, bytes: &[u8]) -> Result<()> {
+        let Slot::Live(p) = &mut self.slot else {
+            anyhow::bail!("the pane never started");
+        };
+        p.write(bytes)?;
+        self.last_input = Some(Instant::now());
+        self.had_output_since_input = false;
+        Ok(())
+    }
+
+    fn screen_text(&self) -> String {
+        match &self.slot {
+            Slot::Live(p) => p.screen_text(),
+            Slot::Failed { screen, .. } => screen.screen().contents(),
         }
     }
 
@@ -245,6 +264,8 @@ struct Runtime {
     events: Sender<PaneEvent>,
     size: Rect,
     save_error: Option<String>,
+    /// Pane-tool waits still pending, re-checked every tick.
+    pane_service: PaneService,
 }
 
 impl Runtime {
@@ -347,15 +368,22 @@ impl Runtime {
     /// Writes what was typed into a pane, framed as a paste when it is one.
     fn send(&mut self, typed: Typed) {
         if let Some(e) = self.entries.get_mut(&typed.id)
-            && let Slot::Live(p) = &mut e.slot
+            && let Slot::Live(p) = &e.slot
         {
             let bracketed = p.screen().screen().bracketed_paste();
             let bytes = frame_input(typed.bytes, typed.keys, bracketed);
             // Writing to an exited pane fails, and there is nothing to do about it.
-            let _ = p.write(&bytes);
-            e.last_input = Some(Instant::now());
-            e.had_output_since_input = false;
+            let _ = e.type_in(&bytes);
         }
+    }
+
+    /// Answers the pane-tool requests queued on `rx` and re-checks pending waits, without
+    /// blocking. Returns whether any request arrived (the screen may need a redraw).
+    fn serve_pane_requests(&mut self, rx: &Receiver<PaneRequest>) -> bool {
+        let mut service = std::mem::take(&mut self.pane_service);
+        let changed = service.serve(self, rx);
+        self.pane_service = service;
+        changed
     }
 
     /// Writes the batch's pending sends, one write per pane.
@@ -425,6 +453,62 @@ impl Runtime {
     }
 }
 
+/// The panes as the pane tools see them.
+impl PaneHost for Runtime {
+    fn panes(&self) -> Vec<PaneInfo> {
+        let now = Instant::now();
+        let mut panes: Vec<PaneInfo> = self
+            .entries
+            .iter()
+            .map(|(id, e)| PaneInfo {
+                id: *id,
+                kind: e.spec().kind.clone(),
+                label: title(e.spec()),
+                state: e.state(now, self.session.idle_ms),
+                last_output: match &e.slot {
+                    Slot::Live(p) => p.last_output(),
+                    Slot::Failed { .. } => now,
+                },
+            })
+            .collect();
+        panes.sort_by_key(|p| p.id);
+        panes
+    }
+
+    fn screen_text(&self, id: PaneId) -> Option<String> {
+        self.entries.get(&id).map(Entry::screen_text)
+    }
+
+    fn write(&mut self, id: PaneId, bytes: &[u8]) -> std::result::Result<(), String> {
+        let e = self.entries.get_mut(&id).ok_or("no such pane")?;
+        e.type_in(bytes).map_err(|err| format!("{err:#}"))
+    }
+
+    /// Opens the pane at the end of the active tab, keeping the user's focus where it was.
+    fn spawn(&mut self, kind: PaneKind) -> std::result::Result<PaneId, String> {
+        if self.app.tabs.is_empty() {
+            self.app.add_tab("main".into(), Split::Vertical);
+            self.app.active = 0;
+        }
+        let tab = self.app.active.min(self.app.tabs.len() - 1);
+        let focus = self.app.tabs[tab].focus;
+        let had_panes = !self.app.tabs[tab].panes.is_empty();
+        let id = self.next_id;
+        Runtime::spawn(self, tab, new_spec(kind));
+        if had_panes {
+            self.app.tabs[tab].focus = focus;
+        }
+        match self.entries.get(&id).map(|e| &e.slot) {
+            Some(Slot::Live(_)) => Ok(id),
+            Some(Slot::Failed { screen, .. }) => Err(format!(
+                "pane {id} did not start: {}",
+                screen.screen().contents().trim()
+            )),
+            None => Err("the pane was not created".into()),
+        }
+    }
+}
+
 /// Runs the multiplexer until the user quits.
 pub fn run(opts: RunOptions) -> Result<()> {
     let project = opts.project_dir;
@@ -451,6 +535,7 @@ pub fn run(opts: RunOptions) -> Result<()> {
         events: tx,
         size: Rect::new(0, 0, cols, rows),
         save_error: None,
+        pane_service: PaneService::default(),
     };
     for tab in rt.session.tabs.clone() {
         let ti = rt.app.add_tab(tab.name, tab.split);
@@ -463,7 +548,8 @@ pub fn run(opts: RunOptions) -> Result<()> {
         t.focus = 0;
     }
 
-    let result = event_loop(&mut rt, &mut terminal, &rx);
+    // No pane bridge until an MCP server is started for this session.
+    let result = event_loop(&mut rt, &mut terminal, &rx, None);
     // Dropping the panes kills their processes.
     rt.entries.clear();
     drop(terminal);
@@ -478,6 +564,7 @@ fn event_loop(
     rt: &mut Runtime,
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     rx: &Receiver<PaneEvent>,
+    pane_requests: Option<&Receiver<PaneRequest>>,
 ) -> Result<()> {
     let mut dirty = true;
     let mut last_draw = Instant::now();
@@ -485,6 +572,9 @@ fn event_loop(
         while let Ok(ev) = rx.try_recv() {
             rt.pane_event(ev);
             dirty = true;
+        }
+        if let Some(requests) = pane_requests {
+            dirty |= rt.serve_pane_requests(requests);
         }
         // Wait briefly for input, then take everything already queued without waiting. What is
         // typed in the batch is written per pane at the end of it, or before any other action.
@@ -540,6 +630,76 @@ mod tests {
             cwd: None,
             label: None,
         }
+    }
+
+    /// A runtime with no terminal: enough to own panes and serve pane tools.
+    fn headless(project: &std::path::Path) -> (Runtime, Receiver<PaneEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(parse_leader("ctrl+g").unwrap());
+        app.add_tab("main".into(), Split::Vertical);
+        let rt = Runtime {
+            project: project.to_path_buf(),
+            session: Session::default_for(project),
+            app,
+            entries: HashMap::new(),
+            next_id: 1,
+            events: tx,
+            size: Rect::new(0, 0, 120, 40),
+            save_error: None,
+            pane_service: PaneService::default(),
+        };
+        (rt, rx)
+    }
+
+    #[test]
+    fn pane_tools_spawn_list_and_type_without_moving_focus() {
+        use crate::mcp::panes::{PaneBridge, call};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut rt, _events) = headless(dir.path());
+        rt.spawn(0, spec(PaneKind::Shell));
+        let (tx, requests) = mpsc::channel();
+        let bridge = PaneBridge(tx);
+        let tool = |name: &'static str, args: serde_json::Value| {
+            let bridge = bridge.clone();
+            std::thread::spawn(move || call(&bridge, name, args.as_object().unwrap()))
+        };
+        // Drives the loop side until the tool call answers.
+        let serve = |rt: &mut Runtime, t: std::thread::JoinHandle<_>| {
+            while !t.is_finished() {
+                rt.serve_pane_requests(&requests);
+                std::thread::sleep(POLL);
+            }
+            t.join().unwrap()
+        };
+
+        let spawned = serve(
+            &mut rt,
+            tool("spawn_pane", serde_json::json!({"kind": "shell"})),
+        );
+        assert_eq!(spawned.unwrap(), r#"{"id":2}"#);
+        assert_eq!(rt.app.tabs[0].panes, vec![1, 2]);
+        assert_eq!(rt.app.focused(), Some(1), "the user's focus stays put");
+
+        let listed = serve(&mut rt, tool("list_panes", serde_json::json!({}))).unwrap();
+        let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(listed[1]["id"], 2);
+        assert_eq!(listed[1]["kind"], "shell");
+        assert_eq!(listed[1]["label"], "shell");
+
+        let sent = serve(
+            &mut rt,
+            tool(
+                "send_to_pane",
+                serde_json::json!({"id": 2, "text": "echo hi\n"}),
+            ),
+        );
+        assert!(sent.is_ok(), "{sent:?}");
+        assert!(rt.entries[&2].last_input.is_some());
+        let unknown = serve(
+            &mut rt,
+            tool("send_to_pane", serde_json::json!({"id": 9, "text": "x"})),
+        );
+        assert!(unknown.unwrap_err().contains("no pane 9"));
     }
 
     #[test]

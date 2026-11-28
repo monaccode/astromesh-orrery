@@ -2,8 +2,10 @@
 //!
 //! Streamable HTTP at `http://127.0.0.1:<ephemeral>/mcp`, guarded by a random
 //! per-start bearer token. The server owns a tokio runtime on its own thread so the
-//! rest of Orrery stays synchronous; dropping [`McpServer`] stops it.
+//! rest of Orrery stays synchronous; dropping [`McpServer`] stops it. Given a
+//! [`PaneBridge`], it also serves the pane tools, answered by the event loop.
 
+pub mod panes;
 pub mod workspace;
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
@@ -30,6 +32,8 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 
+pub use panes::PaneBridge;
+
 /// A running MCP server. Dropping it shuts the server down and joins its thread.
 pub struct McpServer {
     pub port: u16,
@@ -39,8 +43,9 @@ pub struct McpServer {
 }
 
 impl McpServer {
-    /// Starts the server for workspace `root` on `127.0.0.1` with an ephemeral port.
-    pub fn start(root: PathBuf) -> anyhow::Result<McpServer> {
+    /// Starts the server for workspace `root` on `127.0.0.1` with an ephemeral port. With
+    /// `panes`, the pane tools are listed and served too.
+    pub fn start(root: PathBuf, panes: Option<PaneBridge>) -> anyhow::Result<McpServer> {
         let root = dunce::canonicalize(&root)
             .with_context(|| format!("workspace root {} is not accessible", root.display()))?;
         let token = new_token()?;
@@ -66,7 +71,7 @@ impl McpServer {
             .spawn({
                 let token = token.clone();
                 let shutdown = shutdown.clone();
-                move || serve(runtime, listener, root, token, shutdown)
+                move || serve(runtime, listener, root, panes, token, shutdown)
             })
             .context("cannot spawn the MCP server thread")?;
 
@@ -104,6 +109,7 @@ fn serve(
     runtime: tokio::runtime::Runtime,
     listener: tokio::net::TcpListener,
     root: PathBuf,
+    panes: Option<PaneBridge>,
     token: String,
     shutdown: CancellationToken,
 ) {
@@ -113,7 +119,12 @@ fn serve(
             .with_cancellation_token(shutdown.child_token());
         let root = Arc::new(root);
         let service = StreamableHttpService::new(
-            move || Ok(WorkspaceServer { root: root.clone() }),
+            move || {
+                Ok(WorkspaceServer {
+                    root: root.clone(),
+                    panes: panes.clone(),
+                })
+            },
             Arc::new(LocalSessionManager::default()),
             config,
         );
@@ -178,10 +189,16 @@ pub struct ToolInfo {
 
 /// The tools Orrery serves. Single source for the server and the agent manifests.
 ///
-/// `with_panes` selects the pane tools too; they arrive with the pane bridge, so for
-/// now both catalogs hold the workspace tools only.
+/// `with_panes` adds the pane tools, served only when the server has a [`PaneBridge`].
 pub fn tool_catalog(with_panes: bool) -> Vec<ToolInfo> {
-    let _ = with_panes;
+    let mut tools = workspace_catalog();
+    if with_panes {
+        tools.extend(panes::catalog());
+    }
+    tools
+}
+
+fn workspace_catalog() -> Vec<ToolInfo> {
     vec![
         ToolInfo {
             name: "read_file",
@@ -277,6 +294,7 @@ pub fn tool_catalog(with_panes: bool) -> Vec<ToolInfo> {
 #[derive(Clone)]
 struct WorkspaceServer {
     root: Arc<PathBuf>,
+    panes: Option<PaneBridge>,
 }
 
 impl ServerHandler for WorkspaceServer {
@@ -291,7 +309,7 @@ impl ServerHandler for WorkspaceServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let tools = tool_catalog(false)
+        let tools = tool_catalog(self.panes.is_some())
             .into_iter()
             .map(|t| {
                 let Value::Object(schema) = t.input_schema else {
@@ -311,9 +329,14 @@ impl ServerHandler for WorkspaceServer {
         let root = self.root.clone();
         let name = request.name.to_string();
         let args = request.arguments.unwrap_or_default();
-        let outcome = tokio::task::spawn_blocking(move || dispatch(&root, &name, &args))
-            .await
-            .unwrap_or_else(|e| Err(format!("tool panicked: {e}")));
+        let panes = self.panes.clone();
+        // Pane tools block until the event loop answers; workspace tools do file and process I/O.
+        let outcome = tokio::task::spawn_blocking(move || match panes {
+            Some(bridge) if panes::is_pane_tool(&name) => panes::call(&bridge, &name, &args),
+            _ => dispatch(&root, &name, &args),
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("tool panicked: {e}")));
         let result = match outcome {
             Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
             Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
@@ -399,6 +422,30 @@ mod tests {
             tool_catalog(false)
                 .iter()
                 .all(|t| t.input_schema.is_object())
+        );
+    }
+
+    #[test]
+    fn pane_tools_join_the_catalog_only_with_panes() {
+        let names = |with| -> Vec<&str> { tool_catalog(with).iter().map(|t| t.name).collect() };
+        assert!(names(false).iter().all(|n| !panes::is_pane_tool(n)));
+        let all = names(true);
+        assert_eq!(all.len(), names(false).len() + 5);
+        assert!(all.contains(&"wait_pane"));
+        let writes: Vec<&str> = tool_catalog(true)
+            .iter()
+            .filter(|t| t.writes)
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(
+            writes,
+            [
+                "write_file",
+                "edit_file",
+                "run_command",
+                "send_to_pane",
+                "spawn_pane"
+            ]
         );
     }
 

@@ -3,7 +3,9 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
-use orrery::mcp::McpServer;
+use orrery::mcp::panes::{PaneHost, PaneInfo, PaneRequest, PaneService};
+use orrery::mcp::{McpServer, PaneBridge};
+use orrery::session::PaneKind;
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, ClientConfig};
 use rmcp::transport::StreamableHttpClientTransport;
@@ -38,7 +40,7 @@ fn request_status(server: &McpServer, method: &str, auth: Option<&str>, body: &s
 fn server() -> (tempfile::TempDir, McpServer) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("hello.txt"), "hola orrery\n").unwrap();
-    let server = McpServer::start(dir.path().to_path_buf()).unwrap();
+    let server = McpServer::start(dir.path().to_path_buf(), None).unwrap();
     (dir, server)
 }
 
@@ -138,6 +140,116 @@ async fn lists_tools_and_calls_read_file() {
 
     client.cancel().await.unwrap();
     // Drop the server off the async runtime: Drop joins its thread.
+    tokio::task::spawn_blocking(move || drop(server))
+        .await
+        .unwrap();
+}
+
+/// A loop that owns no panes, served on its own thread until the bridge goes away.
+struct EmptyHost;
+
+impl PaneHost for EmptyHost {
+    fn panes(&self) -> Vec<PaneInfo> {
+        vec![]
+    }
+    fn screen_text(&self, _id: u64) -> Option<String> {
+        None
+    }
+    fn write(&mut self, _id: u64, _bytes: &[u8]) -> Result<(), String> {
+        Err("no panes".into())
+    }
+    fn spawn(&mut self, _kind: PaneKind) -> Result<u64, String> {
+        Err("no panes".into())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pane_tools_are_served_only_with_a_bridge() {
+    let (tx, rx) = std::sync::mpsc::channel::<PaneRequest>();
+    let fake_loop = std::thread::spawn(move || {
+        let mut service = PaneService::default();
+        loop {
+            service.serve(&mut EmptyHost, &rx);
+            if service.pending() == 0
+                && matches!(
+                    rx.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected)
+                )
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let server = McpServer::start(dir.path().to_path_buf(), Some(PaneBridge(tx))).unwrap();
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(server.url())
+            .auth_header(server.token.clone()),
+    );
+    let client = ClientConfig::default().serve(transport).await.unwrap();
+
+    let tools = client.list_all_tools().await.unwrap();
+    let names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
+    for pane_tool in [
+        "list_panes",
+        "read_pane",
+        "send_to_pane",
+        "spawn_pane",
+        "wait_pane",
+    ] {
+        assert!(names.iter().any(|n| n == pane_tool), "{names:?}");
+    }
+
+    let result = client
+        .call_tool(CallToolRequestParams::new("list_panes"))
+        .await
+        .unwrap();
+    let value = serde_json::to_value(&result).unwrap();
+    assert_ne!(value["isError"], true, "{value}");
+    assert_eq!(value["content"][0]["text"], "[]", "{value}");
+
+    let args = serde_json::json!({"id": 7, "text": "hi\n"});
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("send_to_pane")
+                .with_arguments(args.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(value["isError"], true, "{value}");
+
+    client.cancel().await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        drop(server);
+        fake_loop.join().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pane_tools_are_unknown_without_a_bridge() {
+    let (_dir, server) = server();
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(server.url())
+            .auth_header(server.token.clone()),
+    );
+    let client = ClientConfig::default().serve(transport).await.unwrap();
+    let result = client
+        .call_tool(CallToolRequestParams::new("list_panes"))
+        .await
+        .unwrap();
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(value["isError"], true, "{value}");
+    assert!(
+        value["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unknown tool")
+    );
+    client.cancel().await.unwrap();
     tokio::task::spawn_blocking(move || drop(server))
         .await
         .unwrap();

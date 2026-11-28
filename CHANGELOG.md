@@ -15,6 +15,15 @@
   y `grep` va línea a línea y omite (y nombra) archivos de más de 4 MiB. Los errores vuelven como
   resultados `isError`. `tool_catalog()` es la
   fuente única de la lista de tools y marca las de escritura.
+- Tools de paneles por MCP (`orrery::mcp::panes`): `list_panes` (`[{id, kind, label, state}]`),
+  `read_pane` (últimas N líneas de la pantalla visible, 60 por defecto), `send_to_pane` (texto
+  tecleado, cada salto de línea es Enter; error si el panel no existe o ya salió), `spawn_pane`
+  (claude, codex o shell al final de la pestaña activa, sin mover el foco del usuario; los paneles
+  de agente todavía no están disponibles) y `wait_pane` (`regex`, `idle_ms`, `exit` o `waiting`;
+  devuelve `{matched, timed_out, state}`, timeout de 120 s por defecto y 10 min como máximo).
+  `send_to_pane` y `spawn_pane` son de escritura. `McpServer::start(root, panes)` las lista y sirve
+  solo con un `PaneBridge`; el loop las contesta en cada tick sin bloquearse: las esperas quedan
+  pendientes y se re-chequean hasta que coinciden, el panel sale o se cierra, o vence el timeout.
 
 ## [0.0.1] - 2026-11-27
 
