@@ -90,6 +90,13 @@
   al soltar un `Runtime` ya cosechado no se mata su grupo (el id puede ser de otro proceso). Si en
   Windows no se puede crear el job object, queda un aviso en `.orrery/astromesh.log` y en el
   resultado de `run_command` (`warning`).
+- La barra de confirmación de un panel de agente muestra la llamada entera: una fila por argumento
+  (`path`, `cwd`, `command`, `id` primero, el resto en orden alfabético). Un valor que no entra en
+  su fila se corta en cabeza…cola con `[N chars hidden]`; si algo quedó cortado o las filas no
+  entran en el panel, una `y` suelta no confirma y la barra dice `call too long to show — press v to
+  view, n to decline`. `v` abre la llamada completa (JSON indentado, con scroll) sobre la pestaña,
+  donde `y` confirma y `n`/Esc rechazan. Antes la barra recortaba la llamada al ancho del panel y una
+  `y` confirmaba lo que no se veía.
 
 ## [0.0.1] - 2026-11-27
 

@@ -6,9 +6,9 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
-use crate::agent_pane::{AgentPane, Line as ChatLine, line_text, pending_bar};
+use crate::agent_pane::{AgentPane, Line as ChatLine, full_view_lines, line_text};
 use crate::app::{App, Mode};
 use crate::detect::PaneState;
 use crate::layout::{inner, pane_rects};
@@ -148,6 +148,40 @@ fn draw_panes(f: &mut Frame, app: &App, views: &[PaneView], body: Rect) {
             }
         }
     }
+    // The full view of a pending call covers every pane of the tab.
+    let focused = tab.panes.get(tab.focus);
+    if let Some(Body::Agent(pane)) = views
+        .iter()
+        .find(|v| Some(&v.id) == focused)
+        .map(|v| &v.body)
+    {
+        draw_full_view(f, pane, body);
+    }
+}
+
+/// The pending call of `pane`, whole and pretty-printed, over `area`, when its full view is open.
+fn draw_full_view(f: &mut Frame, pane: &AgentPane, area: Rect) {
+    let Some((call, scroll)) = pane.full_view() else {
+        return;
+    };
+    f.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(AMBER))
+        .title(format!(
+            " confirm {}? · y confirms · n / Esc declines · ↑↓ PgUp PgDn scroll ",
+            call.tool
+        ));
+    f.render_widget(block, area);
+    let content = inner(area);
+    let rows: Vec<(String, Style)> = full_view_lines(call)
+        .iter()
+        .skip(scroll)
+        .flat_map(|l| wrap(l, content.width))
+        .take(usize::from(content.height))
+        .map(|r| (r, Style::new()))
+        .collect();
+    draw_rows(f, rows, content);
 }
 
 fn draw_status_bar(f: &mut Frame, app: &App, views: &[PaneView], area: Rect) {
@@ -220,8 +254,8 @@ fn chat_style(line: &ChatLine) -> Style {
     }
 }
 
-/// An agent pane: the transcript's last rows, the confirmation bar while a call waits, and the
-/// input line at the bottom.
+/// An agent pane: the transcript's last rows, the pending call (a bar and one row per argument)
+/// while it waits, and the input line at the bottom.
 fn draw_agent(f: &mut Frame, pane: &AgentPane, area: Rect, focused: bool) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -230,17 +264,24 @@ fn draw_agent(f: &mut Frame, pane: &AgentPane, area: Rect, focused: bool) {
     let width = usize::from(area.width);
     let input_row = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
     let mut reserved = 1;
-    if let Some((tool, args)) = &transcript.pending
+    if let Some(block) = pane.lay_out_pending(area.width, area.height)
         && area.height >= 2
     {
-        reserved = 2;
-        let bar = Rect::new(area.x, area.y + area.height - 2, area.width, 1);
-        let style = Style::new()
+        // As much of the block as fits above the input line; a block cut here does not fit, so
+        // its bar already says so.
+        let shown = (1 + block.rows.len()).min(usize::from(area.height - 1)) as u16;
+        reserved = 1 + shown;
+        let top = area.y + area.height - 1 - shown;
+        let bar_style = Style::new()
             .fg(Color::Black)
             .bg(AMBER)
             .add_modifier(Modifier::BOLD);
-        let text: String = pending_bar(tool, args).chars().take(width).collect();
-        f.render_widget(Paragraph::new(text).style(style), bar);
+        let rows = std::iter::once((block.bar, bar_style))
+            .chain(block.rows.into_iter().map(|r| (r, Style::new().fg(AMBER))))
+            .take(usize::from(shown))
+            .map(|(text, style)| (text.chars().take(width).collect(), style))
+            .collect();
+        draw_rows(f, rows, Rect::new(area.x, top, area.width, shown));
     }
     let rows: Vec<(String, Style)> = transcript
         .lines
@@ -408,14 +449,60 @@ mod tests {
         assert!(all.contains("On it."), "{all}");
         assert!(all.contains(r#"→ read_file({"path":"a.txt"})"#), "{all}");
         assert!(all.contains("✓ ok"), "{all}");
-        // The bar sits right above the input line, at the bottom of the pane.
-        assert!(
-            row(&buf, 10).contains(r#"confirm write_file({"path":"a.txt"})?  y / n"#),
-            "{all}"
-        );
-        assert_eq!(buf[(5, 10)].bg, AMBER);
+        // The bar, then one row per argument, right above the input line.
+        assert!(row(&buf, 9).contains("confirm write_file?  y / n"), "{all}");
+        assert_eq!(buf[(5, 9)].bg, AMBER);
+        assert!(row(&buf, 10).contains("  path: a.txt"), "{all}");
         assert!(row(&buf, 11).starts_with("│> "), "{all}");
         assert!(!all.contains("tok"), "the connections never show: {all}");
+    }
+
+    #[test]
+    fn agent_pane_with_a_long_call_says_so_and_v_shows_it_whole() {
+        use serde_json::json;
+        let mut f = crate::agent_pane::tests::fake();
+        let command = format!("cargo test {}", "x".repeat(4_990));
+        f.event(json!({"type": "done", "answer": "",
+                       "pendiente": {"tool": "run_command", "argumentos": {"command": command}}}));
+        let views = [PaneView {
+            id: 1,
+            title: "orrery-coder".into(),
+            state: f.pane.state(),
+            body: Body::Agent(&f.pane),
+        }];
+        let buf = render(&app(&[1]), &views);
+        let all = (0..14).map(|y| row(&buf, y)).collect::<Vec<_>>().join("\n");
+        assert!(
+            row(&buf, 9).contains(crate::agent_pane::TOO_LONG_BAR),
+            "{all}"
+        );
+        assert!(row(&buf, 10).contains("  command: cargo test xx"), "{all}");
+        assert!(row(&buf, 10).contains("chars hidden]"), "{all}");
+        // Drawing it is what tells the pane the call was not shown whole.
+        f.pane
+            .key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(f.sent.try_recv().is_err());
+
+        f.pane
+            .key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        let views = [PaneView {
+            id: 1,
+            title: "orrery-coder".into(),
+            state: f.pane.state(),
+            body: Body::Agent(&f.pane),
+        }];
+        let buf = render(&app(&[1]), &views);
+        let all = (0..14).map(|y| row(&buf, y)).collect::<Vec<_>>().join("\n");
+        assert!(
+            row(&buf, 1).contains("confirm run_command? · y confirms"),
+            "{all}"
+        );
+        assert!(
+            row(&buf, 3).contains(r#""command": "cargo test xx"#),
+            "{all}"
+        );
+        // The pretty-printed call wraps over the rows below.
+        assert!(row(&buf, 4).contains("xxxxxxxx"), "{all}");
     }
 
     #[test]

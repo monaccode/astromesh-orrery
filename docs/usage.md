@@ -140,16 +140,26 @@ model_name = "llama3.1:8b"             # model of every bundled agent
 
 ### Confirmations
 
-Every tool that writes waits for you. When the agent asks for one, the pane shows
+Every tool that writes waits for you. When the agent asks for one, the pane shows the whole call
+above the input line: a bar, then one row per argument (`path`, `cwd`, `command` and `id` first, the
+others alphabetically):
 
 ```
-confirm write_file({"path":"a.txt", ...})?  y / n
+confirm write_file?  y / n
+  path: src/main.rs
+  content: fn main() {}\n
 ```
 
 Press a lone `y` to confirm or a lone `n` to decline. Keys that arrive in one burst (a paste, fast
 typing) or a repeated key are text, not an answer. Text another agent injects into the pane
 (`send_to_pane`) is sent as `origen: agente` and can never confirm: an agent cannot approve its own
 request. Without a pending call, `y` and `n` are typed normally.
+
+A value too long for its row is cut to its head and tail with `[N chars hidden]` in between. Then,
+or when the rows do not fit in the pane, the bar says `call too long to show — press v to view, n
+to decline` and a lone `y` does nothing: you cannot confirm what you could not see. `v` opens the
+call, pretty-printed and whole, over the tab; scroll it with the arrows, PgUp/PgDn, Home and End,
+press `y` to confirm or `n`/Esc to decline.
 
 ### Bundled agents
 

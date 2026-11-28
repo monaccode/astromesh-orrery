@@ -193,6 +193,8 @@ fn agent_pane_against_fake_ws() {
         pane.screen_text()
     );
 
+    // What a draw does: a lone `y` confirms only a call the pane showed whole.
+    assert!(pane.lay_out_pending(80, 24).unwrap().fits);
     pane.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
     let second = message(&seen);
     assert_eq!(
@@ -292,7 +294,7 @@ fn e2e_agent_pane_chats_and_confirms_through_orrery() {
         .to_string();
     assert_eq!(token.len(), 64);
     wait_screen(&pane, "the confirmation bar", |s| {
-        s.contains(r#"confirm write_file({"path":"a.txt"})?  y / n"#)
+        s.contains("confirm write_file?  y / n") && s.contains("  path: a.txt")
     });
 
     keys(&mut pane, &["y"]);

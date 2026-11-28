@@ -6,6 +6,7 @@
 //! loop drains the inbox with [`AgentPane::poll`] every tick. The `connections` bundle (the MCP
 //! server's address and token) rides in every message and is never shown or stored.
 
+use std::cell::Cell;
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -46,8 +47,15 @@ pub struct Transcript {
     pub lines: Vec<Line>,
     /// A run is in flight.
     pub busy: bool,
-    /// The gated call waiting for a human "si": `(tool, arguments as JSON)`.
-    pub pending: Option<(String, String)>,
+    /// The gated call waiting for a human "si".
+    pub pending: Option<PendingCall>,
+}
+
+/// A gated call waiting for a human "si": the tool and its arguments as the runtime sent them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingCall {
+    pub tool: String,
+    pub args: Value,
 }
 
 impl Transcript {
@@ -80,12 +88,15 @@ impl Transcript {
                 self.pending = match &event["pendiente"] {
                     Value::Object(p) => {
                         let tool = p.get("tool").and_then(Value::as_str).unwrap_or_default();
-                        let args = compact(p.get("argumentos").unwrap_or(&Value::Null));
+                        let args = p.get("argumentos").cloned().unwrap_or(Value::Null);
                         self.lines.push(Line::Pending {
                             tool: tool.to_string(),
-                            args: args.clone(),
+                            args: compact(&args),
                         });
-                        Some((tool.to_string(), args))
+                        Some(PendingCall {
+                            tool: tool.to_string(),
+                            args,
+                        })
                     }
                     _ => None,
                 };
@@ -129,9 +140,112 @@ pub fn line_text(line: &Line) -> String {
     }
 }
 
-/// The confirmation bar shown while a call waits for the human.
+/// The confirmation line `read_pane` shows while a call waits for the human.
 pub fn pending_bar(tool: &str, args: &str) -> String {
     format!("confirm {tool}({args})?  y / n")
+}
+
+/// The bar of a pending call too long to show whole in its pane.
+pub const TOO_LONG_BAR: &str = "call too long to show — press v to view, n to decline";
+
+/// Argument keys shown first, in this order; the others follow alphabetically.
+const FIRST_KEYS: [&str; 4] = ["path", "cwd", "command", "id"];
+
+/// The pending call as the pane draws it above the input line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingBlock {
+    /// `confirm <tool>?  y / n`, or [`TOO_LONG_BAR`] when the call does not fit.
+    pub bar: String,
+    /// One row per argument, `  key: value`; a value too long for its row is elided.
+    pub rows: Vec<String>,
+    /// Every argument is shown whole and every row fits: a lone `y` may confirm.
+    pub fits: bool,
+}
+
+/// Lays out `call` for a pane `width` x `height` (the input line included).
+pub fn pending_block(call: &PendingCall, width: u16, height: u16) -> PendingBlock {
+    let width = usize::from(width);
+    let mut elided = false;
+    let rows: Vec<String> = arg_entries(&call.args)
+        .into_iter()
+        .map(|(key, value)| {
+            let label = format!("  {key}: ");
+            let room = width.saturating_sub(label.chars().count());
+            let text = value_text(value);
+            match elide(&text, room) {
+                Some(short) => {
+                    elided = true;
+                    format!("{label}{short}")
+                }
+                None => format!("{label}{text}"),
+            }
+        })
+        .collect();
+    // The bar and the rows above the input line.
+    let fits = !elided && 1 + rows.len() < usize::from(height);
+    let bar = if fits {
+        format!("confirm {}?  y / n", call.tool)
+    } else {
+        TOO_LONG_BAR.to_string()
+    };
+    PendingBlock { bar, rows, fits }
+}
+
+/// The arguments in display order: [`FIRST_KEYS`] first, then the rest alphabetically. A value
+/// that is not an object is one entry, `arguments`.
+fn arg_entries(args: &Value) -> Vec<(&str, &Value)> {
+    match args {
+        Value::Null => vec![],
+        Value::Object(map) => {
+            let rank = |k: &str| {
+                FIRST_KEYS
+                    .iter()
+                    .position(|f| *f == k)
+                    .unwrap_or(FIRST_KEYS.len())
+            };
+            let mut entries: Vec<(&str, &Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_by(|a, b| rank(a.0).cmp(&rank(b.0)).then(a.0.cmp(b.0)));
+            entries
+        }
+        other => vec![("arguments", other)],
+    }
+}
+
+/// A value on one line: a string as its JSON escape without the quotes (a newline is `\n`),
+/// anything else as compact JSON.
+fn value_text(v: &Value) -> String {
+    match v {
+        Value::String(_) => {
+            let quoted = v.to_string();
+            quoted[1..quoted.len() - 1].to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// `text` as `head…[N chars hidden]…tail` in at most `room` chars; `None` when it fits whole.
+fn elide(text: &str, room: usize) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= room {
+        return None;
+    }
+    let marker = |n: usize| format!("…[{n} chars hidden]…");
+    let keep = room.saturating_sub(marker(chars.len()).chars().count());
+    let head = keep.div_ceil(2);
+    let tail = keep - head;
+    let head: String = chars[..head].iter().collect();
+    let tail: String = chars[chars.len() - tail..].iter().collect();
+    Some(format!("{head}{}{tail}", marker(chars.len() - keep)))
+}
+
+/// The full view of a pending call: its arguments, pretty-printed, one line per row.
+pub fn full_view_lines(call: &PendingCall) -> Vec<String> {
+    serde_json::to_string_pretty(&call.args)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
 }
 
 /// What reaches the pane from its socket thread.
@@ -158,6 +272,11 @@ pub struct AgentPane {
     inbox: Receiver<Inbound>,
     /// A run finished (or failed) since the pane opened: with nothing in flight, it waits for you.
     answered: bool,
+    /// The last draw showed the pending call whole ([`PendingBlock::fits`]): only then does a
+    /// lone `y` confirm it. Reset whenever the pending call changes.
+    shown_whole: Cell<bool>,
+    /// The full view of the pending call is open, scrolled this many lines down.
+    full_view: Option<usize>,
     closed: bool,
     last_activity: Instant,
 }
@@ -205,6 +324,8 @@ impl AgentPane {
             outbox,
             inbox,
             answered: false,
+            shown_whole: Cell::new(false),
+            full_view: None,
             closed: false,
             last_activity: Instant::now(),
         }
@@ -221,6 +342,9 @@ impl AgentPane {
                         self.answered = true;
                     }
                     self.transcript.apply(&event);
+                    if matches!(kind, Some("done")) {
+                        self.forget_layout();
+                    }
                 }
                 Ok(Inbound::Closed(why)) => self.close(why),
                 Err(TryRecvError::Empty) => break,
@@ -242,12 +366,37 @@ impl AgentPane {
             self.closed = true;
             self.transcript.busy = false;
             self.transcript.pending = None;
+            self.forget_layout();
             self.transcript.lines.push(Line::Error(why));
         }
     }
 
+    /// The pending call changed: what the last draw showed no longer counts.
+    fn forget_layout(&mut self) {
+        self.shown_whole.set(false);
+        self.full_view = None;
+    }
+
+    /// Lays out the pending call for this pane's `width` x `height` (as [`pending_block`]) and
+    /// records whether it was shown whole. The pane's draw calls it every frame.
+    pub fn lay_out_pending(&self, width: u16, height: u16) -> Option<PendingBlock> {
+        let block = self
+            .transcript
+            .pending
+            .as_ref()
+            .map(|call| pending_block(call, width, height));
+        self.shown_whole.set(block.as_ref().is_some_and(|b| b.fits));
+        block
+    }
+
+    /// The full view of the pending call, when open: the call and how far it is scrolled.
+    pub fn full_view(&self) -> Option<(&PendingCall, usize)> {
+        Some((self.transcript.pending.as_ref()?, self.full_view?))
+    }
+
     /// A key typed by the person. Enter sends the input line; with a call waiting and nothing
-    /// typed yet, `y` confirms it ("si") and `n` declines it ("no").
+    /// typed yet, `y` confirms it ("si") if the pane showed it whole, `n` declines it ("no") and
+    /// `v` opens its full view, where `y` confirms and `n`/Esc decline.
     pub fn key(&mut self, key: KeyEvent) {
         self.key_as(key, key.kind == KeyEventKind::Press);
     }
@@ -273,19 +422,28 @@ impl AgentPane {
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if self.full_view.is_some() && self.transcript.pending.is_some() {
+            self.full_view_key(key, may_answer && plain);
+            return;
+        }
         match key.code {
-            KeyCode::Char(c @ ('y' | 'Y' | 'n' | 'N'))
+            KeyCode::Char(c @ ('y' | 'Y' | 'n' | 'N' | 'v' | 'V'))
                 if may_answer
                     && plain
                     && self.input.is_empty()
                     && self.transcript.pending.is_some() =>
             {
-                let answer = if c.eq_ignore_ascii_case(&'y') {
-                    "si"
-                } else {
-                    "no"
-                };
-                let _ = self.send(answer, Origin::Human);
+                match c.to_ascii_lowercase() {
+                    'y' if self.shown_whole.get() => {
+                        let _ = self.send("si", Origin::Human);
+                    }
+                    // Not shown whole: it is confirmed from the full view.
+                    'y' => {}
+                    'n' => {
+                        let _ = self.send("no", Origin::Human);
+                    }
+                    _ => self.full_view = Some(0),
+                }
             }
             KeyCode::Char(c) if plain => self.input.push(c),
             KeyCode::Backspace => {
@@ -300,6 +458,39 @@ impl AgentPane {
             }
             _ => {}
         }
+    }
+
+    /// A key in the full view: `y` confirms, `n`/Esc decline, the arrows and pages scroll.
+    fn full_view_key(&mut self, key: KeyEvent, may_answer: bool) {
+        const PAGE: usize = 10;
+        let last = self
+            .transcript
+            .pending
+            .as_ref()
+            .map_or(0, |c| full_view_lines(c).len().saturating_sub(1));
+        let scroll = self.full_view.unwrap_or(0);
+        let scroll = match key.code {
+            KeyCode::Char('y' | 'Y') if may_answer => {
+                let _ = self.send("si", Origin::Human);
+                return;
+            }
+            KeyCode::Char('n' | 'N') if may_answer => {
+                let _ = self.send("no", Origin::Human);
+                return;
+            }
+            KeyCode::Esc => {
+                let _ = self.send("no", Origin::Human);
+                return;
+            }
+            KeyCode::Up => scroll.saturating_sub(1),
+            KeyCode::Down => scroll + 1,
+            KeyCode::PageUp => scroll.saturating_sub(PAGE),
+            KeyCode::PageDown => scroll + PAGE,
+            KeyCode::Home => 0,
+            KeyCode::End => last,
+            _ => scroll,
+        };
+        self.full_view = Some(scroll.min(last));
     }
 
     /// Text typed into the pane by another agent (`send_to_pane`): sent as one message from an
@@ -337,6 +528,7 @@ impl AgentPane {
         }));
         // The runtime drops a waiting call on any message but a human "si".
         self.transcript.pending = None;
+        self.forget_layout();
         self.transcript.busy = true;
         self.last_activity = Instant::now();
         Ok(())
@@ -358,8 +550,8 @@ impl AgentPane {
     /// The transcript as plain text, for `read_pane`.
     pub fn screen_text(&self) -> String {
         let mut out: Vec<String> = self.transcript.lines.iter().map(line_text).collect();
-        if let Some((tool, args)) = &self.transcript.pending {
-            out.push(pending_bar(tool, args));
+        if let Some(call) = &self.transcript.pending {
+            out.push(pending_bar(&call.tool, &compact(&call.args)));
         }
         out.join("\n")
     }
@@ -521,9 +713,11 @@ pub(crate) mod tests {
     }
 
     impl Fake {
+        /// Delivers `event`, then lays the pane out as an 80 x 24 draw would.
         pub(crate) fn event(&mut self, event: Value) {
             self.events.send(Inbound::Event(event)).unwrap();
             self.pane.poll();
+            self.pane.lay_out_pending(80, 24);
         }
 
         fn sent_json(&self) -> Value {
@@ -581,7 +775,13 @@ pub(crate) mod tests {
     fn done_with_pendiente_sets_pending() {
         let t = apply_all(&[json!({"type": "status"}), done_pending()]);
         let args = r#"{"path":"a.txt"}"#.to_string();
-        assert_eq!(t.pending, Some(("write_file".into(), args.clone())));
+        assert_eq!(
+            t.pending,
+            Some(PendingCall {
+                tool: "write_file".into(),
+                args: json!({"path": "a.txt"})
+            })
+        );
         assert!(!t.busy);
         assert_eq!(
             t.lines,
@@ -738,6 +938,117 @@ pub(crate) mod tests {
         f.pane.poll();
         assert_eq!(f.pane.state(), PaneState::Exited(None));
         assert!(f.pane.screen_text().ends_with("error: gone"));
+    }
+
+    fn done_with(tool: &str, args: Value) -> Value {
+        json!({"type": "done", "answer": "", "pendiente": {"tool": tool, "argumentos": args}})
+    }
+
+    #[test]
+    fn long_command_elided_and_y_disabled() {
+        let mut f = fake();
+        let command = format!("echo {}", "x".repeat(4_995));
+        f.event(done_with(
+            "run_command",
+            json!({"command": command, "cwd": "."}),
+        ));
+        let block = f.pane.lay_out_pending(80, 24).unwrap();
+        assert!(!block.fits);
+        assert_eq!(block.bar, TOO_LONG_BAR);
+        assert_eq!(block.rows[0], "  cwd: .");
+        let row = &block.rows[1];
+        assert!(row.starts_with("  command: echo xx"), "{row}");
+        assert!(row.contains("chars hidden]"), "{row}");
+        assert!(row.ends_with("xxx"), "{row}");
+        assert!(row.chars().count() <= 80, "{row}");
+        let hidden: usize = row
+            .split("…[")
+            .nth(1)
+            .and_then(|r| r.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap();
+        let shown = row.chars().count()
+            - "  command: ".len()
+            - format!("…[{hidden} chars hidden]…").chars().count();
+        assert_eq!(shown + hidden, 5_000);
+        // A lone y does not confirm what was not shown; n still declines.
+        f.pane.key(key('y'));
+        assert!(
+            f.sent.try_recv().is_err(),
+            "y confirmed a call it could not show"
+        );
+        assert_eq!(f.pane.input(), "");
+        assert!(f.pane.transcript().pending.is_some());
+        f.pane.key(key('n'));
+        assert_eq!(f.sent_json()["query"], "no");
+    }
+
+    #[test]
+    fn short_call_all_keys_shown_path_first() {
+        let mut f = fake();
+        f.event(done_with(
+            "write_file",
+            json!({"content": "fn main() {}\n", "path": "src/main.rs", "append": false}),
+        ));
+        let block = f.pane.lay_out_pending(80, 24).unwrap();
+        assert!(block.fits);
+        assert_eq!(block.bar, "confirm write_file?  y / n");
+        assert_eq!(
+            block.rows,
+            [
+                "  path: src/main.rs",
+                "  append: false",
+                r"  content: fn main() {}\n",
+            ]
+        );
+        f.pane.key(key('y'));
+        assert_eq!(f.sent_json()["query"], "si");
+    }
+
+    #[test]
+    fn a_call_taller_than_the_pane_does_not_fit() {
+        let call = PendingCall {
+            tool: "t".into(),
+            args: json!({"a": 1, "b": 2, "c": 3}),
+        };
+        assert!(pending_block(&call, 80, 5).fits);
+        assert!(!pending_block(&call, 80, 4).fits);
+    }
+
+    #[test]
+    fn full_view_y_confirms() {
+        let mut f = fake();
+        let command = "x".repeat(5_000);
+        f.event(done_with("run_command", json!({"command": command})));
+        f.pane.key(key('v'));
+        let (call, scroll) = f.pane.full_view().expect("v opens the full view");
+        assert_eq!((call.tool.as_str(), scroll), ("run_command", 0));
+        let lines = full_view_lines(call);
+        assert!(lines.iter().any(|l| l.contains(&command)), "{lines:?}");
+        // Scrolling stays inside the call; other keys do nothing.
+        f.pane.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(f.pane.full_view().unwrap().1, lines.len() - 1);
+        f.pane.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(f.pane.full_view().unwrap().1, lines.len() - 1);
+        f.pane.key(key('a'));
+        assert_eq!(f.pane.input(), "");
+        // y in a burst is not an answer here either.
+        f.pane.keys(&[key('y'), key('y')]);
+        assert!(f.sent.try_recv().is_err());
+        f.pane.key(key('y'));
+        let sent = f.sent_json();
+        assert_eq!(
+            (sent["query"].as_str(), sent["origen"].as_str()),
+            (Some("si"), Some("humano"))
+        );
+        assert!(f.pane.full_view().is_none());
+
+        // Esc declines from the full view.
+        f.event(done_with("run_command", json!({"command": "ls"})));
+        f.pane.key(key('v'));
+        f.pane.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(f.sent_json()["query"], "no");
+        assert!(f.pane.full_view().is_none());
     }
 
     #[test]
