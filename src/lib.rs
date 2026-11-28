@@ -2,6 +2,7 @@ pub mod app;
 pub mod detect;
 pub mod keys;
 pub mod layout;
+pub mod mcp;
 pub mod pane;
 mod run;
 pub mod session;

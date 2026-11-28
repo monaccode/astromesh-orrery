@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- Servidor MCP local (`orrery::mcp`): streamable HTTP en `http://127.0.0.1:<puerto efímero>/mcp`
+  sobre `rmcp` + axum, en su propio hilo con runtime tokio; token bearer aleatorio de 32 bytes por
+  arranque (comparación en tiempo constante, 401 antes de cualquier manejo MCP); se detiene al
+  soltar `McpServer`. Tools de workspace `read_file`, `write_file`, `edit_file`, `list_files`
+  (respeta `.gitignore`), `grep` y `run_command` (`cmd /c` / `sh -c`, timeout que mata el árbol de
+  procesos, salida limitada a 64 KiB), confinadas a la raíz del proyecto tras resolver `..`,
+  symlinks y junctions; los errores vuelven como resultados `isError`. `tool_catalog()` es la
+  fuente única de la lista de tools y marca las de escritura.
+
 ## [0.0.1] - 2026-11-27
 
 ### Added
