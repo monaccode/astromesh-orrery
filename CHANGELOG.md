@@ -61,6 +61,9 @@
   soltarlo; en Windows lo cierra el job object). Solo una pulsación suelta de `y`/`n` contesta: dentro
   de una ráfaga (pegado, tecleo rápido) o repetida es texto. Las escrituras al WebSocket tienen
   timeout de 10 s.
+- Documentación de la v1: `docs/usage.md` (sección `[astromesh]`, paneles de agentes, confirmaciones
+  `y`/`n`, qué puede hacer cada agente, flag de loopback, nota de confianza sobre `session.toml`) y
+  `docs/v1-acceptance.md` (checklist de aceptación, pendiente de correr con clave de proveedor).
 
 ### Fixed
 

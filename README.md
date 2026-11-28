@@ -12,8 +12,9 @@
 
 *[Leer en español](https://github.com/monaccode/astromesh-orrery/blob/main/README.es.md)*
 
-> **Status: v0 in progress: multiplexer, build from source.** The design is in
-> [docs/design.es.md](docs/design.es.md); there is no published release yet.
+> **Status: v1 in progress: multiplexer plus Astromesh agent panes, build from source.** The
+> design is in [docs/design.es.md](docs/design.es.md); there is no published release yet. The v1
+> acceptance checklist is in [docs/v1-acceptance.md](docs/v1-acceptance.md).
 
 An orrery is the mechanical model of the solar system: many bodies moving at once, all geared to
 one center. Orrery is a terminal multiplexer for coding agents, in the spirit of
@@ -54,7 +55,9 @@ cargo install --git https://github.com/monaccode/astromesh-orrery --branch devel
 orrery            # or: orrery -C <project dir>
 ```
 
-Keys, `session.toml` and the "needs you" rule are in [docs/usage.md](docs/usage.md).
+Keys, `session.toml`, agent panes and the "needs you" rule are in [docs/usage.md](docs/usage.md).
+Native agents need a provider API key or a local model; until core 0.76.0 is published, point
+`[astromesh] core` at a local checkout of the core.
 
 ## Roadmap
 
