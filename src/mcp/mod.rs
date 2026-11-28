@@ -268,7 +268,7 @@ fn workspace_catalog() -> Vec<ToolInfo> {
         ToolInfo {
             name: "grep",
             description: "Search workspace text files for a regex; returns `path:line: text`. \
-                          At most 500 matches.",
+                          At most 500 matches; lines over 300 chars are cut.",
             input_schema: json!({
                 "type": "object",
                 "properties": {

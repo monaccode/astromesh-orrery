@@ -31,6 +31,10 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 pub const MAX_TIMEOUT_MS: u64 = 600_000;
 /// Files larger than this are skipped by `grep` (and named in its result).
 pub const GREP_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Longest matching line `grep` reports, in chars; a longer one is cut and ends in `…`.
+pub const GREP_MAX_LINE_CHARS: usize = 300;
+/// Skipped files `grep` names; past this many they are only counted.
+const GREP_MAX_SKIPPED_NAMES: usize = 20;
 
 const TRUNCATED: &str = "[truncated]";
 
@@ -289,22 +293,28 @@ pub fn grep(
     let matcher = glob_matcher(glob)?;
     let mut out = Vec::new();
     let mut skipped = Vec::new();
+    let mut skipped_count = 0usize;
     'files: for (file, rel) in walk_files(&root, &start, matcher.as_ref()) {
         if std::fs::metadata(&file).is_ok_and(|m| m.len() > GREP_MAX_FILE_BYTES) {
-            skipped.push(rel);
+            skipped_count += 1;
+            if skipped.len() < GREP_MAX_SKIPPED_NAMES {
+                skipped.push(rel);
+            }
             continue;
         }
         let Ok(handle) = File::open(&file) else {
             continue;
         };
-        // A file's matches count only if the whole file is UTF-8 text.
+        // A file's matches count only if the whole file is UTF-8 text, so it is read to the
+        // end; only what fits the remaining budget (plus one, to tell it overflowed) is kept.
+        let keep = GREP_MAX_MATCHES - out.len() + 1;
         let mut found = Vec::new();
         for (n, line) in BufReader::new(handle).lines().enumerate() {
             let Ok(line) = line else {
                 continue 'files; // binary or unreadable
             };
-            if re.is_match(&line) {
-                found.push(format!("{rel}:{}: {line}", n + 1));
+            if found.len() < keep && re.is_match(&line) {
+                found.push(format!("{rel}:{}: {}", n + 1, clip_line(&line)));
             }
         }
         for m in found {
@@ -315,14 +325,25 @@ pub fn grep(
             out.push(m);
         }
     }
-    if !skipped.is_empty() {
+    if skipped_count > 0 {
+        let more = match skipped_count - skipped.len() {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
         out.push(format!(
-            "[skipped {} file(s) over 4 MiB: {}]",
-            skipped.len(),
+            "[skipped {skipped_count} file(s) over 4 MiB: {}{more}]",
             skipped.join(", ")
         ));
     }
     Ok(out.join("\n"))
+}
+
+/// `line` cut at [`GREP_MAX_LINE_CHARS`] chars, ending in `…` when something was cut.
+fn clip_line(line: &str) -> std::borrow::Cow<'_, str> {
+    match line.char_indices().nth(GREP_MAX_LINE_CHARS) {
+        Some((cut, _)) => format!("{}…", &line[..cut]).into(),
+        None => line.into(),
+    }
 }
 
 /// Runs `command` through the platform shell with cwd inside the root.
@@ -709,6 +730,46 @@ mod tests {
             out,
             "small.txt:1: a needle\n[skipped 1 file(s) over 4 MiB: huge.txt]"
         );
+    }
+
+    #[test]
+    fn grep_match_all_on_many_lines_is_bounded() {
+        let (_d, root) = tmp();
+        // Under the 4 MiB skip size: 2 files x 1,000 lines x 2,000 chars, every line a match.
+        let text = format!("{}\n", "y".repeat(2_000)).repeat(1_000);
+        fs::write(root.join("a.txt"), &text).unwrap();
+        fs::write(root.join("b.txt"), &text).unwrap();
+        let out = grep(&root, "", None, None).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), GREP_MAX_MATCHES + 1);
+        assert_eq!(*lines.last().unwrap(), TRUNCATED);
+        let first = lines[0];
+        assert!(first.starts_with("a.txt:1: "), "{first}");
+        assert!(first.ends_with('…'), "{first}");
+        assert_eq!(
+            first.chars().count(),
+            "a.txt:1: ".len() + GREP_MAX_LINE_CHARS + 1
+        );
+        // 500 clipped lines, not 2,000 lines of 2,000 chars.
+        assert!(out.len() < GREP_MAX_MATCHES * (GREP_MAX_LINE_CHARS + 32));
+
+        // A short matching line is reported whole.
+        fs::write(root.join("c.txt"), "short needle\n").unwrap();
+        let out = grep(&root, "needle", Some("c.txt"), None).unwrap();
+        assert_eq!(out, "c.txt:1: short needle");
+    }
+
+    #[test]
+    fn grep_names_at_most_20_skipped_files() {
+        let (_d, root) = tmp();
+        for i in 0..25 {
+            let f = File::create(root.join(format!("big{i:02}.txt"))).unwrap();
+            f.set_len(GREP_MAX_FILE_BYTES + 1).unwrap();
+        }
+        let out = grep(&root, "needle", None, None).unwrap();
+        assert!(out.starts_with("[skipped 25 file(s) over 4 MiB: "), "{out}");
+        assert!(out.ends_with(" and 5 more]"), "{out}");
+        assert_eq!(out.matches("big").count(), 20, "{out}");
     }
 
     #[test]

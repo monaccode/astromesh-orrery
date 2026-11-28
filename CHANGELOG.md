@@ -70,6 +70,10 @@
 - En Linux, matar el árbol de procesos (`run_command` con timeout, y el runtime que arranca
   Orrery) no mataba nada: `kill -KILL -<pgid>` de procps-ng toma `-<pgid>` como opción. Ahora se
   pasa `--` antes del grupo.
+- `grep` queda acotado aunque el patrón coincida con todo: cada línea reportada se corta en 300
+  caracteres (con `…`), deja de juntar coincidencias de un archivo al llegar al tope global (sigue
+  leyéndolo para el chequeo de UTF-8) y nombra como mucho 20 archivos omitidos, más la cuenta del
+  resto.
 
 ## [0.0.1] - 2026-11-27
 
