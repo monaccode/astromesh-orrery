@@ -74,6 +74,9 @@
   caracteres (con `…`), deja de juntar coincidencias de un archivo al llegar al tope global (sigue
   leyéndolo para el chequeo de UTF-8) y nombra como mucho 20 archivos omitidos, más la cuenta del
   resto.
+- El prompt de `orrery-supervisor` nombra las tools como las ve el modelo (`orrery_list_panes`,
+  `orrery_spawn_pane`, …: el core registra cada tool MCP como `<servidor>_<tool>`), no por su
+  nombre en el catálogo.
 
 ## [0.0.1] - 2026-11-27
 

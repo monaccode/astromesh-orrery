@@ -510,6 +510,43 @@ mod tests {
         assert!(manifest("nope", &cfg).is_err());
     }
 
+    /// The model sees each tool as `orrery_<name>` (the core's `nombre_de_tool("orrery", name)`),
+    /// so a prompt that names a tool must use that name, and only for tools the agent has.
+    #[test]
+    fn prompts_only_name_tools_the_agent_has() {
+        let registered = regex::Regex::new(r"\borrery_\w+").unwrap();
+        let catalog = tool_catalog(true);
+        for agent in AGENTS {
+            let m = manifest(agent, &AstromeshConfig::default()).unwrap();
+            let prompt = m["spec"]["prompts"]["system"].as_str().unwrap();
+            let has: Vec<String> = orrery_entry(&m)["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| format!("orrery_{}", t["name"].as_str().unwrap()))
+                .collect();
+            for named in registered.find_iter(prompt) {
+                assert!(
+                    has.iter().any(|h| h == named.as_str()),
+                    "{agent}: the prompt names {} but the agent has {has:?}",
+                    named.as_str()
+                );
+            }
+            for info in &catalog {
+                let bare = regex::Regex::new(&format!(r"\b{}\b", info.name)).unwrap();
+                assert!(
+                    !bare.is_match(prompt),
+                    "{agent}: the prompt names `{}`, not `orrery_{}`",
+                    info.name,
+                    info.name
+                );
+            }
+        }
+        let supervisor = manifest("orrery-supervisor", &AstromeshConfig::default()).unwrap();
+        let prompt = supervisor["spec"]["prompts"]["system"].as_str().unwrap();
+        assert!(prompt.contains("orrery_spawn_pane"), "{prompt}");
+    }
+
     /// A request the stub saw: method, URL, body.
     type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
 
