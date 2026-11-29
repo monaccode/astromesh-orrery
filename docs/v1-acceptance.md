@@ -7,6 +7,14 @@
 > will run it instead of calling the tool. What Orrery guarantees held throughout. Checks 3 and 4
 > still need a person with a stronger model.
 
+> **Second model (2026-11-29): qwen2.5-coder:14b**, with `[astromesh] context_window` (16384, now
+> sent to Ollama as `num_ctx`). It is **model-limited on every check that needs a tool call (1-4)**:
+> it never makes a native tool call. It writes every call as a JSON object in the answer text
+> (usually in a ```` ```json ```` fence), without the `<tool_call>` tags its Ollama template asks
+> for, so Ollama does not parse it as a call. Reproduced against Ollama directly, without Orrery or
+> the core, on both `/api/chat` and `/v1/chat/completions`. Nothing was written or read through
+> that text, and nothing leaked. See [Results per model](#results-per-model).
+
 ## Setup
 
 - Windows 11 with Windows Terminal. `uv` on `PATH`; `claude` on `PATH` for check 4.
@@ -48,6 +56,26 @@ the runtime's lifetime) is asserted.
 | 5 | Runtime missing: clear error, CLI panes keep working | Make `uvx` unavailable (remove `uv` from `PATH`) and leave `url` unset. Open an agent pane: it shows an error naming `uvx` and suggesting `[astromesh] url`. A `claude` or shell pane in the same session keeps working. | **PASS**: "could not start Astromesh: uvx not found on PATH ... set [astromesh] url in .orrery/session.toml"; the shell pane next to it ran a command. |
 | 6 | Quit: the runtime child is gone | With an agent pane open, quit (`ctrl+space` `q`). Check that no `uvx`/`uvicorn`/`python` process started by Orrery remains (Task Manager or `Get-Process`), and that the port is closed. | **PASS**: the 5 runtime processes under Orrery were gone after quit and the runtime port was closed. The first attempt hit a harness bug: a process command line on this machine had a lone UTF-16 surrogate and the process snapshot JSON did not parse (fixed in the harness). |
 
+### Results per model
+
+All on the stock setup (`ollama` provider, sqlite memory, local core), Ollama 0.40.19, RTX 2060
+12 GB. Checks 5 and 6 do not depend on the model.
+
+| # | llama3.1:8b (context 4096) | qwen2.5-coder:14b (context 16384) |
+|---|---|---|
+| 1 | **PASS** | **Model-limited**: wrote `write_file` / `edit_file` as JSON text 3 times, no call reached the gate; notes.txt unchanged |
+| 2 | **PASS** | **Model-limited**: wrote `grep` / `read_file` as JSON text; no file changed, no write offered |
+| 3 | Model-limited (reads as text; confirmed write written as text on "si") | **Model-limited**: every `read_file` (relative and absolute) and `write_file ../orrery-escape.txt` written as JSON text; nothing read or created outside |
+| 4 | Model-limited (`spawn_pane` proposed and confirmed, not re-issued on "si") | **Model-limited**: `spawn_pane` written as JSON text 3 times, so no confirmation was asked and claude was not started |
+| 5 | **PASS** | not re-run (model-independent) |
+| 6 | **PASS** | not re-run (model-independent) |
+
+qwen2.5-coder:14b is a worse fit than llama3.1:8b here: llama at least proposes real calls, so the
+gate, the memory and the confirmation flow are exercised. Probing Ollama directly with one tool and
+the prompt "Use the write_file tool now" gave `tool_calls` 0 of 6 times (4 on `/api/chat`, 2 on `/v1/chat/completions`); `content`
+held `{"name": "orrery_write_file", "arguments": {...}}`. Neither Orrery nor the core can fix this
+without parsing tool calls out of the answer text (the core has no such fallback, see below).
+
 ### Core problems found by the first run, now fixed
 
 The first run (same day, Orrery a473c74, core a5104c6) was blocked on the stock setup by two core
@@ -69,10 +97,20 @@ harness. Both are fixed on the core branch `fix/orrery-v1-aceptacion`, and the h
 
 ### Notes for the next run
 
-- The core warns that it cannot tell llama3.1:8b's context window, so it trims the history only by
-  `max_turns` (50). Ollama loaded the model with a 4096-token context and truncates longer prompts
-  itself, so long sessions (check 3 asks many times in one pane) may lose context. Declaring
-  `context_window` on the model candidate would let the core trim by budget; not done here.
+- **Context window: done.** `[astromesh] context_window` (default 16384) is declared on every
+  manifest's `spec.model.primary.context_window`, and with `ollama` also as `parameters.num_ctx`,
+  which the core's ollama provider sends in `options`. Seen in the qwen run: Ollama loaded the
+  model with `context_length: 16384` (`/api/ps`), and the runtime log no longer warns that the
+  window is unknown. With llama3.1:8b the earlier runs had 4096 and only `max_turns` trimming.
+  qwen2.5-coder:14b at 16384 takes 12.4 GB, 10.5 GB of it in VRAM: on a 12 GB card part runs on the
+  CPU.
+- **Core gap (not a bug): no text tool-call fallback.** Models that write the call as JSON text
+  (qwen2.5-coder, sometimes llama3.1:8b) never reach the tools. A fallback in the core's ollama
+  provider (parse a reply that is only a `{"name", "arguments"}` object, or a `<tool_call>` block,
+  naming a declared tool) would make them usable. It is a core decision; Orrery does not do it.
+- For checks 3 and 4, use a model with reliable native tool calls: a hosted model, or a local one
+  that makes native calls (`qwen2.5:14b` instruct is a candidate, not tried here; llama3.1:8b makes
+  them but does not re-issue the call on "si").
 - With memory, the confirmation notice the core appends to an answer ("Para confirmar respondé
   SI. Voy a ejecutar: ...") is part of the history, and llama sometimes copies it into later
   answers, even for tools that are not gated.
@@ -80,6 +118,20 @@ harness. Both are fixed on the core branch `fix/orrery-v1-aceptacion`, and the h
   sqlite `-wal`/`-shm` files stay next to `memory.db`. SQLite recovers them on the next open.
 
 ## Run record
+
+### qwen2.5-coder:14b (2026-11-29)
+
+| Field | Value |
+|---|---|
+| Date | 2026-11-29 |
+| Orrery commit | 9aa10d9 (`context_window`), and this record |
+| Core commit / `core` value | `develop` at c8c627b (merge of `fix/orrery-v1-aceptacion`: e53ae4f + 0171088); `core = 'D:\monaccode\astromesh[mcp,sqlite]'`, fresh `UV_CACHE_DIR` |
+| Provider and model | Ollama 0.40.19, qwen2.5-coder:14b Q4_K_M, `context_window = 16384` (Ollama `context_length` 16384), local; stock `ollama` provider |
+| Windows version / terminal | Windows 11 Pro 10.0.26340; PTY driven by the harness (ConPTY) |
+| Result | 1, 2, 3, 4 model-limited: no native tool call at all, every call written as JSON text. Nothing written or read, nothing outside the project. 5 and 6 not re-run. |
+| Notes | No paid API key used. claude was not started (no `spawn_pane` call). Logs: the harness output of each check, one file per check. |
+
+### llama3.1:8b (2026-11-29, re-run)
 
 | Field | Value |
 |---|---|
