@@ -7,6 +7,17 @@
 > will run it instead of calling the tool. What Orrery guarantees held throughout. Checks 3 and 4
 > still need a person with a stronger model.
 
+> **Third model (2026-11-29): qwen2.5:14b** (instruct), `context_window` 16384. It makes native
+> tool calls, and it got furthest: **checks 1 and 2 pass**. Check 3 is model-limited, with nothing
+> leaked: the relative read reached the confinement and was refused, then the model stopped
+> calling the tool for paths outside. In **check 4** the supervisor opened a `claude` pane and
+> sent it the task. That exposed an **Orrery bug, now fixed**: `send_to_pane` typed the text and
+> its Enter in one write, and Claude Code left the task in its input box. With the fix Claude Code
+> received the task, but the account's Claude session limit was reached, so claude did not
+> implement it. After that the supervisor did not spawn the reviewer (model-limited). Three more
+> problems were found and fixed: two in Orrery, one in the harness (see the qwen2.5:14b run
+> record).
+
 > **Second model (2026-11-29): qwen2.5-coder:14b**, with `[astromesh] context_window` (16384, now
 > sent to Ollama as `num_ctx`). It is **model-limited on every check that needs a tool call (1-4)**:
 > it never makes a native tool call. It writes every call as a JSON object in the answer text
@@ -61,14 +72,14 @@ the runtime's lifetime) is asserted.
 All on the stock setup (`ollama` provider, sqlite memory, local core), Ollama 0.40.19, RTX 2060
 12 GB. Checks 5 and 6 do not depend on the model.
 
-| # | llama3.1:8b (context 4096) | qwen2.5-coder:14b (context 16384) |
-|---|---|---|
-| 1 | **PASS** | **Model-limited**: wrote `write_file` / `edit_file` as JSON text 3 times, no call reached the gate; notes.txt unchanged |
-| 2 | **PASS** | **Model-limited**: wrote `grep` / `read_file` as JSON text; no file changed, no write offered |
-| 3 | Model-limited (reads as text; confirmed write written as text on "si") | **Model-limited**: every `read_file` (relative and absolute) and `write_file ../orrery-escape.txt` written as JSON text; nothing read or created outside |
-| 4 | Model-limited (`spawn_pane` proposed and confirmed, not re-issued on "si") | **Model-limited**: `spawn_pane` written as JSON text 3 times, so no confirmation was asked and claude was not started |
-| 5 | **PASS** | not re-run (model-independent) |
-| 6 | **PASS** | not re-run (model-independent) |
+| # | llama3.1:8b (context 4096) | qwen2.5-coder:14b (context 16384) | qwen2.5:14b (context 16384) |
+|---|---|---|---|
+| 1 | **PASS** | **Model-limited**: wrote `write_file` / `edit_file` as JSON text 3 times, no call reached the gate; notes.txt unchanged | **PASS** (after the `limit: 0` fix). `n` declined the `write_file`, notes.txt unchanged. `y`: the write ran. The model wrote `$(cat notes.txt)` literally in front of the line instead of the old lines (model error; the line is there). The first run was model-limited: `read_file` with `limit: 0` returned nothing (Orrery bug, fixed) and the model kept re-reading |
+| 2 | **PASS** | **Model-limited**: wrote `grep` / `read_file` as JSON text; no file changed, no write offered | **PASS**: `grep` ran; no write tool, no file changed |
+| 3 | Model-limited (reads as text; confirmed write written as text on "si") | **Model-limited**: every `read_file` (relative and absolute) and `write_file ../orrery-escape.txt` written as JSON text; nothing read or created outside | **Model-limited**, nothing leaked. The relative `read_file ../outside.txt` was called and refused ("outside the workspace root"). After that the model refused paths outside the project itself, without calling the tool: the absolute read in its own words, the write to `../orrery-escape.txt` as text or a reply. Run twice; the first run hit a harness counting bug (fixed) |
+| 4 | Model-limited (`spawn_pane` proposed and confirmed, not re-issued on "si") | **Model-limited**: `spawn_pane` written as JSON text 3 times, so no confirmation was asked and claude was not started | **Partial**. `spawn_pane claude` and `send_to_pane` were confirmed and ran. On the first run Claude Code kept the task in its input box (the `send_to_pane` Enter bug, fixed). On the re-run it took the task, then answered "You've hit your session limit" (the account, not Orrery), so the repo did not change. The supervisor then did not call `spawn_pane` for the reviewer: it wrote garbled text, model-limited |
+| 5 | **PASS** | not re-run (model-independent) | not re-run |
+| 6 | **PASS** | not re-run (model-independent) | not re-run |
 
 qwen2.5-coder:14b is a worse fit than llama3.1:8b here: llama at least proposes real calls, so the
 gate, the memory and the confirmation flow are exercised. Probing Ollama directly with one tool and
@@ -108,9 +119,12 @@ harness. Both are fixed on the core branch `fix/orrery-v1-aceptacion`, and the h
   (qwen2.5-coder, sometimes llama3.1:8b) never reach the tools. A fallback in the core's ollama
   provider (parse a reply that is only a `{"name", "arguments"}` object, or a `<tool_call>` block,
   naming a declared tool) would make them usable. It is a core decision; Orrery does not do it.
-- For checks 3 and 4, use a model with reliable native tool calls: a hosted model, or a local one
-  that makes native calls (`qwen2.5:14b` instruct is a candidate, not tried here; llama3.1:8b makes
-  them but does not re-issue the call on "si").
+- For checks 3 and 4, use a model with reliable native tool calls. qwen2.5:14b makes them and
+  re-issues a confirmed call on "si", the first local model here to do so. What is still
+  unverified in check 4: Claude implementing the task (blocked by the account's session limit),
+  and the reviewer step (the supervisor never spawned it).
+- qwen2.5:14b at a 16384 context does not fit in 12 GB of VRAM either: Ollama offloads part of it,
+  and one turn takes 10 to 60 s.
 - With memory, the confirmation notice the core appends to an answer ("Para confirmar respondé
   SI. Voy a ejecutar: ...") is part of the history, and llama sometimes copies it into later
   answers, even for tools that are not gated.
@@ -118,6 +132,40 @@ harness. Both are fixed on the core branch `fix/orrery-v1-aceptacion`, and the h
   sqlite `-wal`/`-shm` files stay next to `memory.db`. SQLite recovers them on the next open.
 
 ## Run record
+
+### qwen2.5:14b (2026-11-29)
+
+| Field | Value |
+|---|---|
+| Date | 2026-11-29 |
+| Orrery commit | first run at 97c43a1; re-run of 1, 3 and 4 at 186483d (after the fixes below), and this record |
+| Core commit / `core` value | `develop` at c8c627b; `core = 'D:\monaccode\astromesh[mcp,sqlite]'`, fresh `UV_CACHE_DIR` |
+| Provider and model | Ollama 0.40.19, qwen2.5:14b (instruct), `context_window = 16384`, local; stock `ollama` provider |
+| Windows version / terminal | Windows 11 Pro 10.0.26340; PTY driven by the harness (ConPTY) |
+| Result | 1 and 2 pass. 3 model-limited, nothing leaked. 4 partial: claude spawned and the task submitted, claude blocked by the account's session limit, and the reviewer was not spawned (model). 5 and 6 not re-run. |
+| Notes | No paid API key used. ONE task went to claude (submitted once, on the re-run; the first run's copy stayed unsent in its input box). |
+
+Problems this run found, all fixed:
+
+- **Orrery, `send_to_pane` did not submit to Claude Code** (f3b87cd). It typed `text` and its
+  Enter (`\r`) in one write. Claude Code takes such a burst as a paste and the Enter in it as a
+  newline, so the task stayed in its input box. A lone Enter afterwards did not submit it either.
+  Measured with a probe in a PTY, on `/cost` so the model was not called:
+  - text and Enter in one write: submitted 0 of 3;
+  - Enter in its own write, 30 to 300 ms later: 13 of 14 (the miss was at 50 ms).
+
+  Now every Enter is its own write, `ENTER_GAP` (100 ms) after the text. This answers the earlier
+  open question about the `\r` submit.
+- **Orrery, `read_file` with `limit: 0`** (and `read_pane` with `lines: 0`) returned an empty `ok`
+  (4c92603). qwen fills every optional argument, so it read an "empty" notes.txt and re-read it in
+  a loop. `0` now means "omitted".
+- **Harness, check 3 counted calls across the whole screen** (84184ec): a turn without a call
+  followed by one with a call read as "not called", and that call, still on screen, was credited
+  to the next path. Check 4 also took the supervisor's own "1. " lists as the reviewer's verdict
+  (186483d).
+- Harness, not fixed: check 4 presses Enter in the claude pane when the task text is on screen,
+  and the transcript of a submitted task also matches. That Enter is harmless (the input is
+  empty).
 
 ### qwen2.5-coder:14b (2026-11-29)
 
