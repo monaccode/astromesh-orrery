@@ -1535,7 +1535,6 @@ dependencies = [
  "tokio-util",
  "toml",
  "tungstenite",
- "unicode-width",
  "ureq",
  "vt100",
  "which",

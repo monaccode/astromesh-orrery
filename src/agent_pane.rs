@@ -6,7 +6,8 @@
 //! loop drains the inbox with [`AgentPane::poll`] every tick. The `connections` bundle (the MCP
 //! server's address and token) rides in every message and is never shown or stored.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -17,7 +18,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::{Value, json};
 use tungstenite::{Message, WebSocket};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::detect::PaneState;
 use crate::mcp::McpServer;
@@ -149,7 +149,7 @@ pub fn pending_bar(tool: &str, args: &str) -> String {
 }
 
 /// The bar of a pending call too long to show whole in its pane.
-pub const TOO_LONG_BAR: &str = "call too long to show — press v to view, n to decline";
+pub const TOO_LONG_BAR: &str = "call too long to show - press v to view, n to decline";
 
 /// Argument keys shown first, in this order; the others follow alphabetically.
 const FIRST_KEYS: [&str; 4] = ["path", "cwd", "command", "id"];
@@ -165,16 +165,16 @@ pub struct PendingBlock {
     pub fits: bool,
 }
 
-/// Lays out `call` for a pane `width` x `height` (the input line included). Widths are terminal
-/// columns: a row wider than the pane, the bar included, means the call does not fit.
+/// Lays out `call` for a pane `width` x `height` (the input line included). The call is shown in
+/// its [`ascii`] form, so one char is one column and counting chars measures the rows exactly.
 pub fn pending_block(call: &PendingCall, width: u16, height: u16) -> PendingBlock {
     let width = usize::from(width);
     let mut whole = true;
     let rows: Vec<String> = arg_entries(&call.args)
         .into_iter()
         .map(|(key, value)| {
-            let label = format!("  {}: ", visible(key));
-            let room = width.saturating_sub(label.width());
+            let label = format!("  {}: ", ascii(&escape_str(key)));
+            let room = width.saturating_sub(label.len());
             let text = value_text(value);
             let row = match elide(&text, room) {
                 Some(short) => {
@@ -183,13 +183,13 @@ pub fn pending_block(call: &PendingCall, width: u16, height: u16) -> PendingBloc
                 }
                 None => format!("{label}{text}"),
             };
-            whole &= row.width() <= width;
+            whole &= row.len() <= width;
             row
         })
         .collect();
-    let bar = format!("confirm {}?  y / n", visible(&call.tool));
+    let bar = format!("confirm {}?  y / n", ascii(&escape_str(&call.tool)));
     // The bar and the rows above the input line.
-    let fits = whole && bar.width() <= width && 1 + rows.len() < usize::from(height);
+    let fits = whole && bar.len() <= width && 1 + rows.len() < usize::from(height);
     let bar = if fits { bar } else { TOO_LONG_BAR.to_string() };
     PendingBlock { bar, rows, fits }
 }
@@ -215,22 +215,24 @@ fn arg_entries(args: &Value) -> Vec<(&str, &Value)> {
     }
 }
 
-/// A value on one line: a string as its JSON escape without the quotes (a newline is `\n`),
-/// anything else as compact JSON; then [`visible`].
+/// `s` as inside a JSON string, without the quotes (a newline is `\n`, a backslash `\\`).
+fn escape_str(s: &str) -> String {
+    let quoted = Value::String(s.to_string()).to_string();
+    quoted[1..quoted.len() - 1].to_string()
+}
+
+/// A value on one line, in [`ascii`] form: a string as its JSON escape without the quotes,
+/// anything else as compact JSON.
 fn value_text(v: &Value) -> String {
-    let text = match v {
-        Value::String(_) => {
-            let quoted = v.to_string();
-            quoted[1..quoted.len() - 1].to_string()
-        }
+    ascii(&match v {
+        Value::String(s) => escape_str(s),
         other => other.to_string(),
-    };
-    visible(&text)
+    })
 }
 
 /// `text` with the characters that change how text reads without being seen (bidi controls
-/// U+202A-202E and U+2066-2069, zero-width U+200B-200D and U+FEFF) written as `\u{XXXX}`, so a
-/// call on screen cannot read differently from the call that runs.
+/// U+202A-202E and U+2066-2069, zero-width U+200B-200D and U+FEFF) written as `\u{XXXX}`. For
+/// transcript lines; the confirmation surfaces use the stricter [`ascii`].
 pub fn visible(text: &str) -> String {
     let hidden = |c: char| {
         matches!(
@@ -252,107 +254,109 @@ pub fn visible(text: &str) -> String {
         .collect()
 }
 
-/// Terminal columns of `c` (control characters count as none).
-fn cols(c: char) -> usize {
-    c.width().unwrap_or(0)
+/// The form a call is confirmed in: printable ASCII (0x20-0x7E) as is, every other char
+/// (non-ASCII, controls, DEL, variation selectors, combining marks, bidi and zero-width
+/// characters) as `\u{XXXX}`. Each char of the result takes exactly one terminal column and
+/// nothing in it can render as something else or not at all.
+pub fn ascii(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if (' '..='~').contains(&c) {
+            out.push(c);
+        } else {
+            out.push_str(&format!("\\u{{{:04X}}}", c as u32));
+        }
+    }
+    out
 }
 
-/// `text` as `head…[N chars hidden]…tail` in at most `room` columns; `None` when it fits whole.
+/// ASCII `text` as `head...[N chars hidden]...tail` in at most `room` chars; `None` when it fits.
 fn elide(text: &str, room: usize) -> Option<String> {
-    if text.width() <= room {
+    let n = text.len();
+    if n <= room {
         return None;
     }
-    let chars: Vec<char> = text.chars().collect();
-    let marker = |n: usize| format!("…[{n} chars hidden]…");
-    // Sized for the most digits N can have, so the real marker is never wider.
-    let keep = room.saturating_sub(marker(chars.len()).width());
-    let mut head = 0;
-    let mut used = 0;
-    while head < chars.len() && used + cols(chars[head]) <= keep.div_ceil(2) {
-        used += cols(chars[head]);
-        head += 1;
-    }
-    let mut tail = 0;
-    while tail < chars.len() - head && used + cols(chars[chars.len() - 1 - tail]) <= keep {
-        used += cols(chars[chars.len() - 1 - tail]);
-        tail += 1;
-    }
-    let shown_head: String = chars[..head].iter().collect();
-    let shown_tail: String = chars[chars.len() - tail..].iter().collect();
+    let marker = |hidden: usize| format!("...[{hidden} chars hidden]...");
+    // Sized for the most digits the count can have, so the real marker is never longer.
+    let keep = room.saturating_sub(marker(n).len());
+    let head = keep.div_ceil(2);
+    let tail = keep - head;
     Some(format!(
-        "{shown_head}{}{shown_tail}",
-        marker(chars.len() - head - tail)
+        "{}{}{}",
+        &text[..head],
+        marker(n - keep),
+        &text[n - tail..]
     ))
 }
 
-/// `text` cut into rows of at most `width` columns (one empty row for empty text). A character
-/// wider than the row gets a row of its own.
+/// Splits `text` into rows of at most `width` characters (one empty row for empty text).
 pub fn wrap(text: &str, width: u16) -> Vec<String> {
     let width = usize::from(width.max(1));
-    let mut rows = vec![];
-    let mut row = String::new();
-    let mut used = 0;
-    for c in text.chars() {
-        let w = cols(c);
-        if used + w > width && !row.is_empty() {
-            rows.push(std::mem::take(&mut row));
-            used = 0;
-        }
-        row.push(c);
-        used += w;
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return vec![String::new()];
     }
-    if !row.is_empty() || rows.is_empty() {
-        rows.push(row);
-    }
-    rows
+    chars.chunks(width).map(|c| c.iter().collect()).collect()
 }
 
-/// The first `width` columns of `text`.
+/// The first `width` characters of `text`.
 pub fn clip(text: &str, width: usize) -> String {
-    let mut used = 0;
-    text.chars()
-        .take_while(|c| {
-            used += cols(*c);
-            used <= width
-        })
-        .collect()
+    text.chars().take(width).collect()
 }
 
-/// The full view of a pending call: its arguments, pretty-printed, wrapped to `width` columns.
-/// The key handling and the draw both scroll over these rows.
+/// The full view of a pending call: its arguments, pretty-printed, in [`ascii`] form, wrapped
+/// to `width` columns. The key handling and the draw both scroll over these rows.
 pub fn full_view_rows(call: &PendingCall, width: u16) -> Vec<String> {
     serde_json::to_string_pretty(&call.args)
         .unwrap_or_default()
         .lines()
-        .flat_map(|l| wrap(&visible(l), width))
+        .flat_map(|l| wrap(&ascii(l), width))
         .collect()
 }
 
-/// The footer of the full view until its last row has been shown.
-pub const SCROLL_TO_END: &str = "scroll to the end to confirm (y) · n / Esc declines";
-/// The footer of the full view once its last row has been shown.
-pub const MAY_CONFIRM: &str = "y confirms · n / Esc declines · ↑↓ PgUp PgDn scroll";
+/// The footer of the full view until every row has been shown.
+pub const SEE_EVERY_ROW: &str = "scroll through the whole call to confirm (y) | n / Esc declines";
+/// The footer of the full view once every row has been shown.
+pub const MAY_CONFIRM: &str = "y confirms | n / Esc declines | Up Down PgUp PgDn Home End scroll";
 
-/// The open full view of a pending call. Written by the draw (what fits, what was seen) and read
-/// by the key handling, so both scroll over the same rows.
+/// The open full view of a pending call. Written by the draw (size, scroll, rows drawn) and read
+/// by the key handling, so both work on the same rows.
 #[derive(Default)]
 struct FullView {
     /// The first row shown.
     scroll: Cell<usize>,
-    /// Size of the last draw's row area.
+    /// Size of the last draw's row area; the rows below are counted at that size.
     width: Cell<u16>,
     height: Cell<u16>,
-    /// The last row has been drawn: only then does `y` confirm.
-    seen_end: Cell<bool>,
+    /// How many rows the call has at that size.
+    total: Cell<usize>,
+    /// Rows drawn at least once at that size. `y` confirms only when it holds every row.
+    seen: RefCell<BTreeSet<usize>>,
+}
+
+impl FullView {
+    fn complete(&self) -> bool {
+        let total = self.total.get();
+        total > 0 && self.seen.borrow().len() == total
+    }
+
+    /// The first row never drawn (0 when all were).
+    fn first_unseen(&self) -> usize {
+        let seen = self.seen.borrow();
+        (0..self.total.get())
+            .find(|i| !seen.contains(i))
+            .unwrap_or(0)
+    }
 }
 
 /// One draw of the full view.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FullViewFrame {
+    /// The tool, in [`ascii`] form.
     pub tool: String,
     /// The rows in view.
     pub rows: Vec<String>,
-    /// [`SCROLL_TO_END`] or [`MAY_CONFIRM`].
+    /// [`SEE_EVERY_ROW`] or [`MAY_CONFIRM`].
     pub footer: &'static str,
 }
 
@@ -502,33 +506,38 @@ impl AgentPane {
         self.full_view.is_some() && self.transcript.pending.is_some()
     }
 
-    /// Lays out the open full view for a row area `width` x `height`: clamps the scroll, and
-    /// records the size and whether the last row is now on screen. The draw calls it every frame.
+    /// Lays out the open full view for a row area `width` x `height`: clamps the scroll and
+    /// records the rows now on screen. A new size forgets the rows seen before. The draw calls it
+    /// every frame.
     pub fn full_view_frame(&self, width: u16, height: u16) -> Option<FullViewFrame> {
         let call = self.transcript.pending.as_ref()?;
         let view = self.full_view.as_ref()?;
-        view.width.set(width);
-        view.height.set(height);
-        let rows = full_view_rows(call, width);
-        let last_top = rows.len().saturating_sub(usize::from(height));
-        let scroll = view.scroll.get().min(last_top);
-        view.scroll.set(scroll);
-        if height > 0 && scroll == last_top {
-            view.seen_end.set(true);
+        if (view.width.get(), view.height.get()) != (width, height) {
+            view.width.set(width);
+            view.height.set(height);
+            view.seen.borrow_mut().clear();
         }
+        let rows = full_view_rows(call, width);
+        view.total.set(rows.len());
+        let height = usize::from(height);
+        let scroll = view.scroll.get().min(rows.len().saturating_sub(height));
+        view.scroll.set(scroll);
+        let shown: Vec<String> = rows.into_iter().skip(scroll).take(height).collect();
+        view.seen.borrow_mut().extend(scroll..scroll + shown.len());
         Some(FullViewFrame {
-            tool: visible(&call.tool),
-            rows: rows
-                .into_iter()
-                .skip(scroll)
-                .take(usize::from(height))
-                .collect(),
-            footer: if view.seen_end.get() {
+            tool: ascii(&escape_str(&call.tool)),
+            rows: shown,
+            footer: if view.complete() {
                 MAY_CONFIRM
             } else {
-                SCROLL_TO_END
+                SEE_EVERY_ROW
             },
         })
+    }
+
+    /// The first row the open full view shows.
+    pub fn full_view_scroll(&self) -> Option<usize> {
+        Some(self.full_view.as_ref()?.scroll.get())
     }
 
     /// A key typed by the person. Enter sends the input line; with a call waiting and nothing
@@ -597,24 +606,23 @@ impl AgentPane {
         }
     }
 
-    /// A key in the full view: `n`/Esc decline, the arrows and pages scroll, and `y` confirms
-    /// once the last row has been drawn; before that it scrolls a page.
+    /// A key in the full view: `n`/Esc decline and the arrows and pages scroll. `y` confirms
+    /// once every row has been drawn at the current size; until then it scrolls to the first row
+    /// not drawn yet.
     fn full_view_key(&mut self, key: KeyEvent, may_answer: bool) {
-        let (Some(call), Some(view)) = (&self.transcript.pending, &self.full_view) else {
+        let Some(view) = &self.full_view else {
             return;
         };
         let height = usize::from(view.height.get());
         let page = height.max(1);
-        let last_top = full_view_rows(call, view.width.get())
-            .len()
-            .saturating_sub(height);
+        let last_top = view.total.get().saturating_sub(height);
         let scroll = view.scroll.get();
         let scroll = match key.code {
-            KeyCode::Char('y' | 'Y') if may_answer && view.seen_end.get() => {
+            KeyCode::Char('y' | 'Y') if may_answer && view.complete() => {
                 let _ = self.send("si", Origin::Human);
                 return;
             }
-            KeyCode::Char('y' | 'Y') if may_answer => scroll + page,
+            KeyCode::Char('y' | 'Y') if may_answer => view.first_unseen(),
             KeyCode::Char('n' | 'N') if may_answer => {
                 let _ = self.send("no", Origin::Human);
                 return;
@@ -1103,14 +1111,14 @@ pub(crate) mod tests {
         assert!(row.ends_with("xxx"), "{row}");
         assert!(row.chars().count() <= 80, "{row}");
         let hidden: usize = row
-            .split("…[")
+            .split("...[")
             .nth(1)
             .and_then(|r| r.split(' ').next())
             .and_then(|n| n.parse().ok())
             .unwrap();
         let shown = row.chars().count()
             - "  command: ".len()
-            - format!("…[{hidden} chars hidden]…").chars().count();
+            - format!("...[{hidden} chars hidden]...").len();
         assert_eq!(shown + hidden, 5_000);
         // A lone y does not confirm what was not shown; n still declines.
         f.pane.key(key('y'));
@@ -1156,131 +1164,168 @@ pub(crate) mod tests {
         assert!(!pending_block(&call, 80, 4).fits);
     }
 
-    /// What the full view draws at `width` x `height` (as the draw does), and whether its last
-    /// row was among them.
-    fn draw_full(f: &Fake, width: u16, height: u16) -> (FullViewFrame, bool) {
+    /// Presses a lone `y` in the full view after each draw at `width` x `height` until it
+    /// answers; returns how many draws it took. Panics if `y` answers before every row was drawn.
+    fn page_with_y_until_sent(
+        f: &mut Fake,
+        width: u16,
+        height: u16,
+        mut drawn: BTreeSet<usize>,
+    ) -> usize {
         let call = f.pane.transcript().pending.clone().unwrap();
-        let all = full_view_rows(&call, width);
-        let frame = f
-            .pane
-            .full_view_frame(width, height)
-            .expect("the full view is open");
-        let at_end = frame.rows.last() == all.last();
-        (frame, at_end)
-    }
-
-    #[test]
-    fn full_view_y_confirms_only_after_the_last_row_was_drawn() {
-        let mut f = fake();
-        let command = "x".repeat(5_000);
-        f.event(done_with("run_command", json!({"command": command})));
-        f.pane.key(key('v'));
-        let call = f.pane.transcript().pending.clone().unwrap();
-        let rows = full_view_rows(&call, 78);
-        assert!(rows.len() > 60, "{} rows", rows.len());
-        assert!(rows.iter().all(|r| r.width() <= 78));
-        // Every x of the command is in some row: nothing is out of reach.
-        let shown: usize = rows.iter().map(|r| r.matches('x').count()).sum();
-        assert_eq!(shown, 5_000);
-
-        // Before any draw, y confirms nothing.
-        f.pane.key(key('y'));
-        assert!(f.sent.try_recv().is_err());
-        let mut drawn_end = false;
-        let mut presses = 0;
-        loop {
-            let (frame, at_end) = draw_full(&f, 78, 20);
-            drawn_end |= at_end;
-            assert_eq!(
-                frame.footer,
-                if drawn_end {
-                    MAY_CONFIRM
-                } else {
-                    SCROLL_TO_END
-                }
-            );
+        let total = full_view_rows(&call, width).len();
+        for draws in 1..=total + 2 {
+            let frame = f.pane.full_view_frame(width, height).unwrap();
+            let top = f.pane.full_view_scroll().unwrap();
+            drawn.extend(top..top + frame.rows.len());
+            let all = drawn.len() == total;
+            assert_eq!(frame.footer, if all { MAY_CONFIRM } else { SEE_EVERY_ROW });
             f.pane.key(key('y'));
-            presses += 1;
             match f.sent.try_recv() {
                 Ok(m) => {
-                    assert!(drawn_end, "y confirmed before the end was drawn");
+                    assert!(all, "y answered with rows never drawn");
                     let sent: Value = serde_json::from_str(&m).unwrap();
-                    assert_eq!(
-                        (sent["query"].as_str(), sent["origen"].as_str()),
-                        (Some("si"), Some("humano"))
-                    );
-                    break;
+                    assert_eq!(sent["query"], "si");
+                    return draws;
                 }
-                Err(_) => assert!(!drawn_end, "y refused after the end was drawn"),
+                Err(_) => assert!(!all, "y refused with every row drawn"),
             }
-            assert!(presses < 20, "y never reached the end");
         }
-        // y scrolled a page at a time: it took more than one press.
-        assert!(presses > 2, "{presses}");
-        assert!(!f.pane.full_view_open());
+        panic!("y never answered");
     }
 
     #[test]
-    fn full_view_end_key_then_draw_allows_y_and_esc_declines() {
+    fn full_view_y_confirms_only_after_every_row_was_drawn() {
         let mut f = fake();
         f.event(done_with(
             "run_command",
             json!({"command": "x".repeat(5_000)}),
         ));
         f.pane.key(key('v'));
-        draw_full(&f, 78, 20);
-        f.pane.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
-        // Scrolled to the end, but not drawn yet: still refused.
+        let call = f.pane.transcript().pending.clone().unwrap();
+        let rows = full_view_rows(&call, 78);
+        assert!(rows.len() > 60, "{} rows", rows.len());
+        assert!(rows.iter().all(|r| r.len() <= 78 && r.is_ascii()));
+        let shown: usize = rows.iter().map(|r| r.matches('x').count()).sum();
+        assert_eq!(shown, 5_000);
+        // Before any draw, y confirms nothing.
         f.pane.key(key('y'));
         assert!(f.sent.try_recv().is_err());
-        f.pane.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
-        let (_, at_end) = draw_full(&f, 78, 20);
-        assert!(at_end);
-        // A burst is never an answer; other keys do nothing.
-        f.pane.keys(&[key('y'), key('y')]);
-        f.pane.key(key('a'));
-        assert!(f.sent.try_recv().is_err());
-        assert_eq!(f.pane.input(), "");
-        f.pane.key(key('y'));
-        assert_eq!(f.sent_json()["query"], "si");
+        let draws = page_with_y_until_sent(&mut f, 78, 20, BTreeSet::new());
+        assert!(draws >= rows.len().div_ceil(20), "{draws}");
+        assert!(!f.pane.full_view_open());
+    }
 
+    #[test]
+    fn end_jump_does_not_skip_middle_rows() {
+        let mut f = fake();
+        f.event(done_with(
+            "run_command",
+            json!({"command": "x".repeat(5_000)}),
+        ));
+        f.pane.key(key('v'));
+        f.pane.full_view_frame(78, 10).unwrap();
+        f.pane.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        let frame = f.pane.full_view_frame(78, 10).unwrap();
+        // Top and bottom drawn, the middle not: still refused, and the footer says so.
+        assert_eq!(frame.footer, SEE_EVERY_ROW);
+        f.pane.key(key('y'));
+        assert!(f.sent.try_recv().is_err());
+        // y went back to the first row not drawn.
+        assert_eq!(f.pane.full_view_scroll(), Some(10));
+        // Drawn so far: the first page and the last one.
+        let call = f.pane.transcript().pending.clone().unwrap();
+        let total = full_view_rows(&call, 78).len();
+        let drawn = (0..10).chain(total - 10..total).collect();
+        page_with_y_until_sent(&mut f, 78, 10, drawn);
+
+        // A burst is never an answer, and Esc declines.
         f.event(done_with("run_command", json!({"command": "ls"})));
         f.pane.key(key('v'));
+        f.pane.full_view_frame(78, 10).unwrap();
+        f.pane.keys(&[key('y'), key('y')]);
+        assert!(f.sent.try_recv().is_err());
         f.pane.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(f.sent_json()["query"], "no");
         assert!(!f.pane.full_view_open());
     }
 
     #[test]
-    fn full_view_wraps_by_columns() {
-        let call = PendingCall {
-            tool: "write_file".into(),
-            args: json!({"content": "\u{6f22}".repeat(100)}),
-        };
-        let rows = full_view_rows(&call, 21);
-        assert!(rows.iter().all(|r| r.width() <= 21), "{rows:?}");
-        let shown: usize = rows.iter().map(|r| r.matches('\u{6f22}').count()).sum();
-        assert_eq!(shown, 100);
-        // A 21-column row holds ten 2-column characters, not 21.
-        assert!(
-            rows.iter().any(|r| r.matches('\u{6f22}').count() == 10),
-            "{rows:?}"
+    fn resize_resets_seen_rows() {
+        let mut f = fake();
+        f.event(done_with(
+            "run_command",
+            json!({"command": "x".repeat(2_000)}),
+        ));
+        f.pane.key(key('v'));
+        // Every row drawn at 78 x 10, by paging.
+        loop {
+            let frame = f.pane.full_view_frame(78, 10).unwrap();
+            if frame.footer == MAY_CONFIRM {
+                break;
+            }
+            f.pane
+                .key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        }
+        // At a new width the rows are new: what was seen does not count.
+        let frame = f.pane.full_view_frame(60, 10).unwrap();
+        assert_eq!(frame.footer, SEE_EVERY_ROW);
+        f.pane.key(key('y'));
+        assert!(f.sent.try_recv().is_err());
+        // Same for a new height: everything drawn at 60 x 10, then one frame at 60 x 9.
+        loop {
+            let frame = f.pane.full_view_frame(60, 10).unwrap();
+            if frame.footer == MAY_CONFIRM {
+                break;
+            }
+            f.pane
+                .key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        }
+        assert_eq!(f.pane.full_view_frame(60, 9).unwrap().footer, SEE_EVERY_ROW);
+        f.pane.key(key('y'));
+        assert!(f.sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_new_pending_call_starts_unseen() {
+        let mut f = fake();
+        f.event(done_with("run_command", json!({"command": "ls"})));
+        f.pane.key(key('v'));
+        assert_eq!(f.pane.full_view_frame(78, 10).unwrap().footer, MAY_CONFIRM);
+        f.event(done_with(
+            "run_command",
+            json!({"command": "x".repeat(2_000)}),
+        ));
+        assert!(!f.pane.full_view_open(), "a new call closes the view");
+        f.pane.key(key('v'));
+        assert_eq!(
+            f.pane.full_view_frame(78, 10).unwrap().footer,
+            SEE_EVERY_ROW
         );
     }
 
     #[test]
-    fn cjk_value_is_measured_in_columns() {
+    fn non_ascii_is_escaped_in_the_block_and_the_full_view() {
         let call = PendingCall {
             tool: "write_file".into(),
             args: json!({"path": "\u{6f22}".repeat(40)}),
         };
-        // 40 chars, 80 columns, after an 8-column label: too wide for 80.
+        // 40 chars, each `\u{6F22}` (8 columns): far too wide for 80.
         let block = pending_block(&call, 80, 24);
         assert!(!block.fits);
+        assert!(
+            block.rows[0].starts_with(r"  path: \u{6F22}\u{6F22}"),
+            "{:?}",
+            block.rows
+        );
         assert!(block.rows[0].contains("chars hidden]"), "{:?}", block.rows);
-        assert!(block.rows[0].width() <= 80, "{:?}", block.rows);
-        // The same at 90 columns fits whole.
-        assert!(pending_block(&call, 90, 24).fits);
+        assert!(block.rows[0].is_ascii() && block.rows[0].len() <= 80);
+        let rows = full_view_rows(&call, 21);
+        assert!(
+            rows.iter().all(|r| r.is_ascii() && r.len() <= 21),
+            "{rows:?}"
+        );
+        assert_eq!(rows.concat().matches(r"\u{6F22}").count(), 40);
     }
 
     #[test]
@@ -1295,6 +1340,15 @@ pub(crate) mod tests {
             args: json!({"a": 1}),
         };
         assert!(!pending_block(&wide_tool, 80, 24).fits);
+        // A tool name is shown escaped too.
+        let odd_tool = PendingCall {
+            tool: "run\u{202E}_command".into(),
+            args: json!({}),
+        };
+        assert_eq!(
+            pending_block(&odd_tool, 80, 24).bar,
+            r"confirm run\u{202E}_command?  y / n"
+        );
     }
 
     #[test]
@@ -1312,8 +1366,29 @@ pub(crate) mod tests {
                 .iter()
                 .any(|r| r.contains(escaped))
         );
-        // Plain text is left alone.
+        // Transcript lines keep the lighter escaping: plain text is left alone.
         assert_eq!(visible("caf\u{e9} \u{6f22}"), "caf\u{e9} \u{6f22}");
+    }
+
+    #[test]
+    fn combining_marks_and_c1_controls_are_escaped() {
+        let tricky = "e\u{301}x\u{85}\u{7f}\u{200E}\u{200F}\u{2764}\u{FE0F}\t\\";
+        let call = PendingCall {
+            tool: "run_command".into(),
+            args: json!({"command": tricky}),
+        };
+        let row = &pending_block(&call, 200, 24).rows[0];
+        assert_eq!(
+            row,
+            r"  command: e\u{0301}x\u{0085}\u{007F}\u{200E}\u{200F}\u{2764}\u{FE0F}\t\\"
+        );
+        let rows = full_view_rows(&call, 200);
+        assert!(rows.iter().all(|r| r.is_ascii()), "{rows:?}");
+        assert!(
+            rows.concat().contains(r"e\u{0301}x\u{0085}\u{007F}"),
+            "{rows:?}"
+        );
+        assert_eq!(ascii("plain ~ text"), "plain ~ text");
     }
 
     #[test]

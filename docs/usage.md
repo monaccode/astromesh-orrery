@@ -155,14 +155,16 @@ typing) or a repeated key are text, not an answer. Text another agent injects in
 (`send_to_pane`) is sent as `origen: agente` and can never confirm: an agent cannot approve its own
 request. Without a pending call, `y` and `n` are typed normally.
 
-A value too long for its row is cut to its head and tail with `[N chars hidden]` in between. Then,
-or when the rows do not fit in the pane, the bar says `call too long to show — press v to view, n
-to decline` and a lone `y` does nothing: you cannot confirm what you could not see. `v` opens the
-call, pretty-printed and whole, over the tab; scroll it with the arrows, PgUp/PgDn, Home and End.
-`n`/Esc decline at any time; `y` confirms only once the end of the call has been on screen (until
-then the footer says `scroll to the end to confirm (y)` and `y` scrolls a page). Widths are
-measured in terminal columns, and bidi controls and zero-width characters are shown as
-`\u{XXXX}`, so what you read is what runs.
+The call is shown in ASCII: every character outside printable ASCII (accents, emoji, CJK,
+control characters, combining marks, bidi and zero-width characters) appears as `\u{XXXX}`, so
+what you read is exactly what runs and nothing can overflow or hide in a row. A value too long for
+its row is cut to `head...[N chars hidden]...tail`. Then, or when the rows do not fit in the pane,
+the bar says `call too long to show - press v to view, n to decline` and a lone `y` does nothing:
+you cannot confirm what you could not see. `v` opens the call, pretty-printed and whole, over the
+tab; scroll it with the arrows, PgUp/PgDn, Home and End. `n`/Esc decline at any time; `y` confirms
+only once every row of the call has been on screen at the current size (until then the footer
+says `scroll through the whole call to confirm (y)` and `y` jumps to the first row not seen yet).
+Resizing the terminal starts the count again.
 
 ### Bundled agents
 

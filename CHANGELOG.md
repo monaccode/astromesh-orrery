@@ -92,18 +92,23 @@
   resultado de `run_command` (`warning`).
 - La barra de confirmación de un panel de agente muestra la llamada entera: una fila por argumento
   (`path`, `cwd`, `command`, `id` primero, el resto en orden alfabético). Un valor que no entra en
-  su fila se corta en cabeza…cola con `[N chars hidden]`; si algo quedó cortado o las filas no
-  entran en el panel, una `y` suelta no confirma y la barra dice `call too long to show — press v to
+  su fila se corta en `cabeza...[N chars hidden]...cola`; si algo quedó cortado o las filas no
+  entran en el panel, una `y` suelta no confirma y la barra dice `call too long to show - press v to
   view, n to decline`. `v` abre la llamada completa (JSON indentado, con scroll) sobre la pestaña,
   donde `y` confirma y `n`/Esc rechazan. Antes la barra recortaba la llamada al ancho del panel y una
   `y` confirmaba lo que no se veía.
-- La vista completa de una llamada pendiente se desplaza por filas ya envueltas (antes por líneas
-  JSON, y el final de un valor largo nunca se alcanzaba) y `y` confirma solo después de que la
-  última fila se dibujó; hasta entonces el pie dice `scroll to the end to confirm (y)` y `y` avanza
-  una página. Los anchos de la barra, las filas y el envoltorio se miden en columnas de terminal
-  (`unicode-width`), y una fila recortada (también por la tool o la clave) impide confirmar con `y`.
-  Los controles bidi (U+202A–202E, U+2066–2069) y los de ancho cero (U+200B–200D, U+FEFF) se
-  muestran como `\u{XXXX}`. El aviso de `run_command` sin job object ya no lleva espacios de más.
+- Las superficies de confirmación (la barra, la vista completa y su título) muestran la llamada en
+  ASCII: todo carácter fuera de 0x20–0x7E (no ASCII, controles, DEL, selectores de variación,
+  marcas combinantes, bidi, ancho cero) se ve como `\u{XXXX}`, así un carácter es una columna y
+  nada puede desbordar la fila, taparse o leerse distinto de lo que corre. Las líneas del
+  transcript siguen escapando solo bidi y ancho cero.
+- La vista completa se desplaza por filas ya envueltas (antes por líneas JSON, y el final de un
+  valor largo nunca se alcanzaba) y `y` confirma solo cuando cada fila se dibujó al menos una vez
+  para esa llamada y ese tamaño; un cambio de tamaño o de llamada pendiente lo reinicia. Hasta
+  entonces el pie dice `scroll through the whole call to confirm (y)` y `y` salta a la primera fila
+  sin ver (`End` salta, pero no cuenta lo que quedó en el medio). Una fila recortada, también por la
+  tool o la clave, impide confirmar desde la barra. El aviso de `run_command` sin job object ya no
+  lleva espacios de más.
 
 ## [0.0.1] - 2026-11-27
 

