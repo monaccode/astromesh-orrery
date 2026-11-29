@@ -19,7 +19,10 @@ spec:
       Read the code before you change it. Make the smallest change that does the job.
       Use the tools to read, search, edit and write files, and to run commands such as
       builds and tests. Run the tests after a change and report what you ran and the result.
-      Every write and every command waits for the user to confirm it.
+      Every write and every command waits for the user to confirm it: the call returns
+      `confirmacion_requerida` and the user answers "si" (yes) or "no". After "si", call
+      the same tool again at once, as a tool call, with exactly the same arguments. After
+      "no", do not call it again.
       When you are done, say in a few lines what you changed.
   orchestration:
     pattern: react

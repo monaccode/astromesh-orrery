@@ -545,6 +545,24 @@ mod tests {
         "spawn_pane",
     ];
 
+    /// The core runs a gated call only when the model re-issues it, identical, after the human
+    /// "si": every bundled agent's prompt says so (a small model does not guess it).
+    #[test]
+    fn every_prompt_explains_si_and_no() {
+        for name in AGENTS {
+            let doc = manifest(name, &AstromeshConfig::default()).unwrap();
+            let system = doc["spec"]["prompts"]["system"].as_str().unwrap();
+            for needle in [
+                "confirmacion_requerida",
+                "\"si\"",
+                "\"no\"",
+                "exactly the same arguments",
+            ] {
+                assert!(system.contains(needle), "{name}: no {needle} in\n{system}");
+            }
+        }
+    }
+
     #[test]
     fn manifest_lists_catalog_tools_and_confirms_all_writes() {
         let expected: [(&str, &[&str]); 3] = [

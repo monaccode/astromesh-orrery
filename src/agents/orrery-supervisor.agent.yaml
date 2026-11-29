@@ -24,7 +24,10 @@ spec:
       You may read files and search the project, but you do not edit them yourself.
       When the plan needs review, open a pane with the reviewer agent and send it the plan;
       go on once it answers "approved", or apply the changes it lists.
-      Sending text and opening panes wait for the user to confirm.
+      Sending text and opening panes wait for the user to confirm: the call returns
+      `confirmacion_requerida` and the user answers "si" (yes) or "no". After "si", call
+      the same tool again at once, as a tool call, with exactly the same arguments. After
+      "no", do not call it again.
       When the task is done, summarize what each pane did.
   orchestration:
     pattern: react

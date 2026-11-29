@@ -116,6 +116,10 @@
   registro, así que el `PATH` (y cualquier variable del registro) volvía al del sistema y se perdía
   lo que había cambiado la shell que lanzó Orrery (un venv activado, un `PATH` sin `uv`). Ahora
   cada panel recibe exactamente el entorno de Orrery.
+- Los prompts de los agentes incluidos explican la confirmación: la llamada vuelve
+  `confirmacion_requerida`, la persona contesta "si" o "no", y tras "si" hay que repetir la misma
+  tool con exactamente los mismos argumentos (el core solo la ejecuta así). Sin esto un modelo chico
+  (llama3.1:8b) contestaba el "si" con texto y la escritura confirmada nunca corría.
 
 ## [0.0.1] - 2026-11-27
 
