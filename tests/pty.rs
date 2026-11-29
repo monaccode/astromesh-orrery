@@ -132,3 +132,57 @@ fn kill_reports_exit() {
     assert_eq!(exited, Some(4));
     assert!(pane.exit_code().is_some());
 }
+
+/// A pane gets Orrery's own environment. On Windows `portable-pty` rebuilds it from the registry,
+/// which drops what the launching shell changed (an activated venv, a PATH without `uv`).
+#[test]
+fn pane_inherits_orrerys_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let expected = dir.path().join("path.txt");
+    std::fs::write(
+        &expected,
+        std::env::var_os("PATH")
+            .unwrap()
+            .to_string_lossy()
+            .as_bytes(),
+    )
+    .unwrap();
+    let file = expected.display().to_string();
+    let launch = if cfg!(windows) {
+        Launch {
+            program: PathBuf::from("powershell.exe"),
+            args: vec![
+                "-NoProfile".into(),
+                "-Command".into(),
+                format!(
+                    "if ($env:PATH -ceq [IO.File]::ReadAllText('{file}')) {{ 'path-same' }} \
+                     else {{ 'path-differs' }}"
+                ),
+            ],
+            cwd: dir.path().to_path_buf(),
+        }
+    } else {
+        Launch {
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                format!(
+                    "[ \"$PATH\" = \"$(cat '{file}')\" ] && echo path-same || echo path-differs"
+                ),
+            ],
+            cwd: dir.path().to_path_buf(),
+        }
+    };
+    let (tx, _rx) = mpsc::channel();
+    let pane = Pane::spawn(1, spec(PaneKind::Command), &launch, 24, 80, tx).unwrap();
+    let done = |p: &Pane| {
+        let s = p.screen_text();
+        s.contains("path-same") || s.contains("path-differs")
+    };
+    assert!(wait_for(&pane, done, TIMEOUT), "{}", pane.screen_text());
+    assert!(
+        pane.screen_text().contains("path-same"),
+        "{}",
+        pane.screen_text()
+    );
+}

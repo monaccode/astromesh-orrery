@@ -64,6 +64,12 @@ impl Pane {
         let mut cmd = CommandBuilder::new(&launch.program);
         cmd.args(&launch.args);
         cmd.cwd(&launch.cwd);
+        // Orrery's own environment, as is. On Windows `CommandBuilder::new` rebuilds it from the
+        // registry, which would undo what the launching shell changed (PATH above all).
+        cmd.env_clear();
+        for (key, value) in std::env::vars_os() {
+            cmd.env(key, value);
+        }
         cmd.env("TERM", "xterm-256color");
         let mut child = pair
             .slave

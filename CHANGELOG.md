@@ -112,6 +112,10 @@
   sin ver (`End` salta, pero no cuenta lo que quedó en el medio). Una fila recortada, también por la
   tool o la clave, impide confirmar desde la barra. El aviso de `run_command` sin job object ya no
   lleva espacios de más.
+- En Windows los paneles no heredaban el entorno de Orrery: `portable-pty` lo rearma desde el
+  registro, así que el `PATH` (y cualquier variable del registro) volvía al del sistema y se perdía
+  lo que había cambiado la shell que lanzó Orrery (un venv activado, un `PATH` sin `uv`). Ahora
+  cada panel recibe exactamente el entorno de Orrery.
 
 ## [0.0.1] - 2026-11-27
 
