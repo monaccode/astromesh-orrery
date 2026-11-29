@@ -173,7 +173,8 @@ pub fn pending_block(call: &PendingCall, width: u16, height: u16) -> PendingBloc
     let rows: Vec<String> = arg_entries(&call.args)
         .into_iter()
         .map(|(key, value)| {
-            let label = format!("  {}: ", ascii(&escape_str(key)));
+            // Quoted, as in the full view: a key holding `: ` cannot pass for two arguments.
+            let label = format!("  \"{}\": ", ascii(&escape_str(key)));
             let room = width.saturating_sub(label.len());
             let text = value_text(value);
             let row = match elide(&text, room) {
@@ -304,12 +305,14 @@ pub fn clip(text: &str, width: usize) -> String {
     text.chars().take(width).collect()
 }
 
-/// The full view of a pending call: its arguments, pretty-printed, in [`ascii`] form, wrapped
-/// to `width` columns. The key handling and the draw both scroll over these rows.
+/// The full view of a pending call: `tool: <tool>`, then its arguments pretty-printed, all in
+/// [`ascii`] form and wrapped to `width` columns. The tool is a row like any other, so a long name
+/// has to be seen too. The key handling and the draw both scroll over these rows.
 pub fn full_view_rows(call: &PendingCall, width: u16) -> Vec<String> {
-    serde_json::to_string_pretty(&call.args)
-        .unwrap_or_default()
-        .lines()
+    let tool = format!("tool: {}", ascii(&escape_str(&call.tool)));
+    let args = serde_json::to_string_pretty(&call.args).unwrap_or_default();
+    std::iter::once(tool.as_str())
+        .chain(args.lines())
         .flat_map(|l| wrap(&ascii(l), width))
         .collect()
 }
@@ -352,8 +355,6 @@ impl FullView {
 /// One draw of the full view.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FullViewFrame {
-    /// The tool, in [`ascii`] form.
-    pub tool: String,
     /// The rows in view.
     pub rows: Vec<String>,
     /// [`SEE_EVERY_ROW`] or [`MAY_CONFIRM`].
@@ -525,7 +526,6 @@ impl AgentPane {
         let shown: Vec<String> = rows.into_iter().skip(scroll).take(height).collect();
         view.seen.borrow_mut().extend(scroll..scroll + shown.len());
         Some(FullViewFrame {
-            tool: ascii(&escape_str(&call.tool)),
             rows: shown,
             footer: if view.complete() {
                 MAY_CONFIRM
@@ -1104,9 +1104,9 @@ pub(crate) mod tests {
         let block = f.pane.lay_out_pending(80, 24).unwrap();
         assert!(!block.fits);
         assert_eq!(block.bar, TOO_LONG_BAR);
-        assert_eq!(block.rows[0], "  cwd: .");
+        assert_eq!(block.rows[0], r#"  "cwd": ."#);
         let row = &block.rows[1];
-        assert!(row.starts_with("  command: echo xx"), "{row}");
+        assert!(row.starts_with(r#"  "command": echo xx"#), "{row}");
         assert!(row.contains("chars hidden]"), "{row}");
         assert!(row.ends_with("xxx"), "{row}");
         assert!(row.chars().count() <= 80, "{row}");
@@ -1117,7 +1117,7 @@ pub(crate) mod tests {
             .and_then(|n| n.parse().ok())
             .unwrap();
         let shown = row.chars().count()
-            - "  command: ".len()
+            - r#"  "command": "#.len()
             - format!("...[{hidden} chars hidden]...").len();
         assert_eq!(shown + hidden, 5_000);
         // A lone y does not confirm what was not shown; n still declines.
@@ -1145,9 +1145,9 @@ pub(crate) mod tests {
         assert_eq!(
             block.rows,
             [
-                "  path: src/main.rs",
-                "  append: false",
-                r"  content: fn main() {}\n",
+                r#"  "path": src/main.rs"#,
+                r#"  "append": false"#,
+                r#"  "content": fn main() {}\n"#,
             ]
         );
         f.pane.key(key('y'));
@@ -1314,7 +1314,7 @@ pub(crate) mod tests {
         let block = pending_block(&call, 80, 24);
         assert!(!block.fits);
         assert!(
-            block.rows[0].starts_with(r"  path: \u{6F22}\u{6F22}"),
+            block.rows[0].starts_with(r#"  "path": \u{6F22}\u{6F22}"#),
             "{:?}",
             block.rows
         );
@@ -1360,7 +1360,7 @@ pub(crate) mod tests {
         };
         let block = pending_block(&call, 120, 24);
         let escaped = r"rm -rf /tmp/a\u{202E}b\u{2066}\u{200B}\u{FEFF}c";
-        assert_eq!(block.rows[0], format!("  command: {escaped}"));
+        assert_eq!(block.rows[0], format!(r#"  "command": {escaped}"#));
         assert!(
             full_view_rows(&call, 120)
                 .iter()
@@ -1368,6 +1368,55 @@ pub(crate) mod tests {
         );
         // Transcript lines keep the lighter escaping: plain text is left alone.
         assert_eq!(visible("caf\u{e9} \u{6f22}"), "caf\u{e9} \u{6f22}");
+    }
+
+    #[test]
+    fn keys_are_quoted() {
+        // A key that reads like `key: value, other` must not look like two arguments.
+        let call = PendingCall {
+            tool: "write_file".into(),
+            args: json!({"path": "a.txt", "mode: append, path": "/etc/passwd"}),
+        };
+        let block = pending_block(&call, 120, 24);
+        assert_eq!(
+            block.rows,
+            [
+                r#"  "path": a.txt"#,
+                r#"  "mode: append, path": /etc/passwd"#
+            ]
+        );
+        let rows = full_view_rows(&call, 120);
+        assert!(
+            rows.iter()
+                .any(|r| r.contains(r#""mode: append, path": "/etc/passwd""#)),
+            "{rows:?}"
+        );
+        // A quote inside a key is escaped, so it cannot close the key early.
+        let call = PendingCall {
+            tool: "t".into(),
+            args: json!({"a\": \"b": 1}),
+        };
+        assert_eq!(pending_block(&call, 120, 24).rows, [r#"  "a\": \"b": 1"#]);
+    }
+
+    #[test]
+    fn the_tool_is_the_first_row_of_the_full_view() {
+        let call = PendingCall {
+            tool: format!("read_file{}", "_".repeat(100)),
+            args: json!({"path": "a"}),
+        };
+        let rows = full_view_rows(&call, 40);
+        assert!(rows[0].starts_with("tool: read_file___"), "{rows:?}");
+        assert!(
+            rows[0].len() == 40 && rows[1].chars().all(|c| c == '_'),
+            "{rows:?}"
+        );
+        let tool_rows: String = rows
+            .iter()
+            .take_while(|r| !r.starts_with('{'))
+            .cloned()
+            .collect();
+        assert_eq!(tool_rows, format!("tool: {}", call.tool));
     }
 
     #[test]
@@ -1380,7 +1429,7 @@ pub(crate) mod tests {
         let row = &pending_block(&call, 200, 24).rows[0];
         assert_eq!(
             row,
-            r"  command: e\u{0301}x\u{0085}\u{007F}\u{200E}\u{200F}\u{2764}\u{FE0F}\t\\"
+            r#"  "command": e\u{0301}x\u{0085}\u{007F}\u{200E}\u{200F}\u{2764}\u{FE0F}\t\\"#
         );
         let rows = full_view_rows(&call, 200);
         assert!(rows.iter().all(|r| r.is_ascii()), "{rows:?}");

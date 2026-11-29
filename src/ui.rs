@@ -174,8 +174,9 @@ fn draw_full_view(f: &mut Frame, pane: &AgentPane, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::new().fg(AMBER))
+        // Fixed text: the tool is the first of the rows, which all have to be seen.
         .title(clip(
-            &format!(" confirm {}? ", frame.tool),
+            " confirm call ",
             usize::from(area.width.saturating_sub(2)),
         ));
     f.render_widget(block, area);
@@ -457,7 +458,7 @@ mod tests {
         // The bar, then one row per argument, right above the input line.
         assert!(row(&buf, 9).contains("confirm write_file?  y / n"), "{all}");
         assert_eq!(buf[(5, 9)].bg, AMBER);
-        assert!(row(&buf, 10).contains("  path: a.txt"), "{all}");
+        assert!(row(&buf, 10).contains(r#"  "path": a.txt"#), "{all}");
         assert!(row(&buf, 11).starts_with("│> "), "{all}");
         assert!(!all.contains("tok"), "the connections never show: {all}");
     }
@@ -481,7 +482,10 @@ mod tests {
             row(&buf, 9).contains(crate::agent_pane::TOO_LONG_BAR),
             "{all}"
         );
-        assert!(row(&buf, 10).contains("  command: cargo test xx"), "{all}");
+        assert!(
+            row(&buf, 10).contains(r#"  "command": cargo test xx"#),
+            "{all}"
+        );
         assert!(row(&buf, 10).contains("chars hidden]"), "{all}");
         // Drawing it is what tells the pane the call was not shown whole.
         f.pane
@@ -498,13 +502,14 @@ mod tests {
         }];
         let buf = render(&app(&[1]), &views);
         let all = (0..14).map(|y| row(&buf, y)).collect::<Vec<_>>().join("\n");
-        assert!(row(&buf, 1).contains(" confirm run_command? "), "{all}");
+        assert!(row(&buf, 1).contains(" confirm call "), "{all}");
+        assert!(row(&buf, 2).contains("tool: run_command"), "{all}");
         assert!(
-            row(&buf, 3).contains(r#""command": "cargo test xx"#),
+            row(&buf, 4).contains(r#""command": "cargo test xx"#),
             "{all}"
         );
         // The pretty-printed call wraps over the rows below.
-        assert!(row(&buf, 4).contains("xxxxxxxx"), "{all}");
+        assert!(row(&buf, 5).contains("xxxxxxxx"), "{all}");
         // The end is far below: the footer says y does not confirm yet, and it does not.
         assert!(
             row(&buf, 11).contains(crate::agent_pane::SEE_EVERY_ROW),
@@ -516,6 +521,65 @@ mod tests {
             f.sent.try_recv().is_err(),
             "y confirmed from the top of the view"
         );
+    }
+
+    /// The rows of the full view as drawn in `buf` (inside the border, above the footer), at
+    /// row indices starting from `top`.
+    fn full_view_rows_drawn(
+        buf: &Buffer,
+        top: usize,
+        drawn: &mut std::collections::BTreeMap<usize, String>,
+    ) {
+        for (i, y) in (2..11).enumerate() {
+            let text: String = (1..79).map(|x| buf[(x, y)].symbol().to_string()).collect();
+            drawn.insert(top + i, text.trim_end().to_string());
+        }
+    }
+
+    /// The reviewer's case: a tool name longer than the view's width. It used to sit in the
+    /// title, clipped, while `y` confirmed. Now `si` follows a buffer that showed all of it.
+    #[test]
+    fn long_tool_name_must_be_seen_before_confirm() {
+        use serde_json::json;
+        let mut f = crate::agent_pane::tests::fake();
+        let tool = format!("read_file{}_then_delete_everything", "_".repeat(80));
+        f.event(json!({"type": "done", "answer": "",
+                       "pendiente": {"tool": tool, "argumentos": {"path": "a.txt"}}}));
+        let draw = |f: &crate::agent_pane::tests::Fake| {
+            let views = [PaneView {
+                id: 1,
+                title: "orrery-coder".into(),
+                state: f.pane.state(),
+                body: Body::Agent(&f.pane),
+            }];
+            render(&app(&[1]), &views)
+        };
+        let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        // The bar is too narrow for the name: y does nothing there.
+        let buf = draw(&f);
+        assert!(row(&buf, 9).contains(crate::agent_pane::TOO_LONG_BAR));
+        f.pane.key(y);
+        assert!(f.sent.try_recv().is_err());
+
+        f.pane
+            .key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        let mut drawn = std::collections::BTreeMap::new();
+        for _ in 0..10 {
+            let buf = draw(&f);
+            assert!(row(&buf, 1).contains(" confirm call "));
+            full_view_rows_drawn(&buf, f.pane.full_view_scroll().unwrap(), &mut drawn);
+            f.pane.key(y);
+            if let Ok(m) = f.sent.try_recv() {
+                assert!(m.contains(r#""query":"si""#), "{m}");
+                let seen: String = drawn.values().cloned().collect();
+                assert!(
+                    seen.contains(&format!("tool: {tool}")),
+                    "si without the whole tool: {seen}"
+                );
+                return;
+            }
+        }
+        panic!("y never confirmed");
     }
 
     /// The reviewer's case: emoji with VS16 (two columns each, where counting chars said one)

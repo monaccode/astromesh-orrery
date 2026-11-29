@@ -294,7 +294,7 @@ fn e2e_agent_pane_chats_and_confirms_through_orrery() {
         .to_string();
     assert_eq!(token.len(), 64);
     wait_screen(&pane, "the confirmation bar", |s| {
-        s.contains("confirm write_file?  y / n") && s.contains("  path: a.txt")
+        s.contains("confirm write_file?  y / n") && s.contains(r#"  "path": a.txt"#)
     });
 
     keys(&mut pane, &["y"]);

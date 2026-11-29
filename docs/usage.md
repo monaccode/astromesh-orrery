@@ -146,8 +146,8 @@ others alphabetically):
 
 ```
 confirm write_file?  y / n
-  path: src/main.rs
-  content: fn main() {}\n
+  "path": src/main.rs
+  "content": fn main() {}\n
 ```
 
 Press a lone `y` to confirm or a lone `n` to decline. Keys that arrive in one burst (a paste, fast

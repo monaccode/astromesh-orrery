@@ -101,7 +101,10 @@
   ASCII: todo carácter fuera de 0x20–0x7E (no ASCII, controles, DEL, selectores de variación,
   marcas combinantes, bidi, ancho cero) se ve como `\u{XXXX}`, así un carácter es una columna y
   nada puede desbordar la fila, taparse o leerse distinto de lo que corre. Las líneas del
-  transcript siguen escapando solo bidi y ancho cero.
+  transcript siguen escapando solo bidi y ancho cero. Las claves van entre comillas (`"key":
+  valor`), así una clave con `: ` no se confunde con otro argumento, y en la vista completa el
+  nombre de la tool es la primera fila (`tool: <tool>`), que hay que ver como las demás; el título
+  es fijo (`confirm call`).
 - La vista completa se desplaza por filas ya envueltas (antes por líneas JSON, y el final de un
   valor largo nunca se alcanzaba) y `y` confirma solo cuando cada fila se dibujó al menos una vez
   para esa llamada y ese tamaño; un cambio de tamaño o de llamada pendiente lo reinicia. Hasta
