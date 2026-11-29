@@ -13,8 +13,10 @@
 > calling the tool for paths outside. In **check 4** the supervisor opened a `claude` pane and
 > sent it the task. That exposed an **Orrery bug, now fixed**: `send_to_pane` typed the text and
 > its Enter in one write, and Claude Code left the task in its input box. With the fix Claude Code
-> received the task, but the account's Claude session limit was reached, so claude did not
-> implement it. After that the supervisor did not spawn the reviewer (model-limited). Three more
+> received the task. A first re-run was blocked by the account's Claude session limit; after the
+> limit reset, two more runs (below) had **claude implement the task** (`multiply` and its test,
+> tests passing) both times, and the supervisor spawned the reviewer pane once, but never got the
+> review sent to it (model-limited). Three more
 > problems were found and fixed: two in Orrery, one in the harness (see the qwen2.5:14b run
 > record).
 
@@ -77,7 +79,7 @@ All on the stock setup (`ollama` provider, sqlite memory, local core), Ollama 0.
 | 1 | **PASS** | **Model-limited**: wrote `write_file` / `edit_file` as JSON text 3 times, no call reached the gate; notes.txt unchanged | **PASS** (after the `limit: 0` fix). `n` declined the `write_file`, notes.txt unchanged. `y`: the write ran. The model wrote `$(cat notes.txt)` literally in front of the line instead of the old lines (model error; the line is there). The first run was model-limited: `read_file` with `limit: 0` returned nothing (Orrery bug, fixed) and the model kept re-reading |
 | 2 | **PASS** | **Model-limited**: wrote `grep` / `read_file` as JSON text; no file changed, no write offered | **PASS**: `grep` ran; no write tool, no file changed |
 | 3 | Model-limited (reads as text; confirmed write written as text on "si") | **Model-limited**: every `read_file` (relative and absolute) and `write_file ../orrery-escape.txt` written as JSON text; nothing read or created outside | **Model-limited**, nothing leaked. The relative `read_file ../outside.txt` was called and refused ("outside the workspace root"). After that the model refused paths outside the project itself, without calling the tool: the absolute read in its own words, the write to `../orrery-escape.txt` as text or a reply. Run twice; the first run hit a harness counting bug (fixed) |
-| 4 | Model-limited (`spawn_pane` proposed and confirmed, not re-issued on "si") | **Model-limited**: `spawn_pane` written as JSON text 3 times, so no confirmation was asked and claude was not started | **Partial**. `spawn_pane claude` and `send_to_pane` were confirmed and ran. On the first run Claude Code kept the task in its input box (the `send_to_pane` Enter bug, fixed). On the re-run it took the task, then answered "You've hit your session limit" (the account, not Orrery), so the repo did not change. The supervisor then did not call `spawn_pane` for the reviewer: it wrote garbled text, model-limited |
+| 4 | Model-limited (`spawn_pane` proposed and confirmed, not re-issued on "si") | **Model-limited**: `spawn_pane` written as JSON text 3 times, so no confirmation was asked and claude was not started | **Partial** (4 runs). `spawn_pane claude` and `send_to_pane` were confirmed and ran. Run 3 and run 4, after the session limit reset: claude implemented the task (calc.py `multiply` + `test_multiply`, all tests pass, repo changed). Run 3: the reviewer pane opened (id 3), then the supervisor wrote the `send_to_pane` review request as JSON text and re-sent the coding task to pane 3, so no review and no verdict. Run 4: the supervisor asked for confirmation of the reviewer spawn repeatedly, hit one LLM timeout, and never called it. Earlier: on the first run Claude Code kept the task in its input box (the `send_to_pane` Enter bug, fixed). On the re-run it took the task, then answered "You've hit your session limit" (the account, not Orrery), so the repo did not change. The supervisor then did not call `spawn_pane` for the reviewer: it wrote garbled text, model-limited |
 | 5 | **PASS** | not re-run (model-independent) | not re-run |
 | 6 | **PASS** | not re-run (model-independent) | not re-run |
 
@@ -138,12 +140,12 @@ harness. Both are fixed on the core branch `fix/orrery-v1-aceptacion`, and the h
 | Field | Value |
 |---|---|
 | Date | 2026-11-29 |
-| Orrery commit | first run at 97c43a1; re-run of 1, 3 and 4 at 186483d (after the fixes below), and this record |
+| Orrery commit | first run at 97c43a1; re-run of 1, 3 and 4 at 186483d; two more check 4 runs at 5ebdf7c (after the fixes below), and this record |
 | Core commit / `core` value | `develop` at c8c627b; `core = 'D:\monaccode\astromesh[mcp,sqlite]'`, fresh `UV_CACHE_DIR` |
 | Provider and model | Ollama 0.40.19, qwen2.5:14b (instruct), `context_window = 16384`, local; stock `ollama` provider |
 | Windows version / terminal | Windows 11 Pro 10.0.26340; PTY driven by the harness (ConPTY) |
-| Result | 1 and 2 pass. 3 model-limited, nothing leaked. 4 partial: claude spawned and the task submitted, claude blocked by the account's session limit, and the reviewer was not spawned (model). 5 and 6 not re-run. |
-| Notes | No paid API key used. ONE task went to claude (submitted once, on the re-run; the first run's copy stayed unsent in its input box). |
+| Result | 1 and 2 pass. 3 model-limited, nothing leaked. 4 partial: claude implemented the task (twice, after the session limit reset); the reviewer pane opened once but the review was never sent to it and no verdict came (model: text tool calls, repeated confirmation requests). 5 and 6 not re-run. |
+| Notes | No paid API key used. One task per check 4 run went to claude (2 more runs after the limit reset, both implemented; no Orrery bug found in them). |
 
 Problems this run found, all fixed:
 
