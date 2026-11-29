@@ -64,6 +64,11 @@
 - Documentación de la v1: `docs/usage.md` (sección `[astromesh]`, paneles de agentes, confirmaciones
   `y`/`n`, qué puede hacer cada agente, flag de loopback, nota de confianza sobre `session.toml`) y
   `docs/v1-acceptance.md` (checklist de aceptación, pendiente de correr con clave de proveedor).
+- `[astromesh] context_window` (16384 por defecto): Orrery lo declara como
+  `spec.model.primary.context_window` en cada manifiesto, así el core recorta el historial por
+  presupuesto de tokens en vez de solo por `max_turns`; con `model_provider = "ollama"` también lo
+  manda como `parameters.num_ctx`, porque Ollama carga el modelo con 4096 tokens y trunca en
+  silencio los prompts más largos.
 
 ### Fixed
 

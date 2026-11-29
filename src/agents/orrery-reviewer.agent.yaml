@@ -1,5 +1,6 @@
 # Orrery's reviewer agent. Orrery fills in, at registration:
 #   spec.model.primary.provider / model  <- [astromesh] model_provider / model_name
+#   spec.model.primary.context_window    <- [astromesh] context_window (also num_ctx on ollama)
 #   the orrery tool's tools[]           <- description and input_schema from Orrery's tool catalog
 #   the orrery tool's confirm           <- every tool that writes
 apiVersion: astromesh/v1

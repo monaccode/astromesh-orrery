@@ -115,6 +115,7 @@ url = "http://127.0.0.1:8000"          # optional: use a running runtime instead
 core = "astromesh[mcp,sqlite]==0.76.0" # what `uvx --from` installs: a package spec or a local path
 model_provider = "ollama"              # provider of every bundled agent
 model_name = "llama3.1:8b"             # model of every bundled agent
+context_window = 16384                 # the model's context window, in tokens
 ```
 
 - With `url` (or the `ASTROMESH_URL` environment variable) Orrery uses that runtime. Without it,
@@ -132,6 +133,14 @@ model_name = "llama3.1:8b"             # model of every bundled agent
   registers, in one file, `.orrery/memory.db` (each pane is its own session). Without it the
   runtime runs the agents with no history: on your `y` the model no longer sees the call it
   proposed, so nothing runs. A custom `core` must keep both extras.
+- `context_window` is declared on every agent's model (`spec.model.primary.context_window`): the
+  core cannot tell a local model's window, and with it trims the conversation history to fit
+  instead of only by turn count. With `model_provider = "ollama"` Orrery also sends it as
+  `parameters.num_ctx`, the context Ollama loads the model with: Ollama's own default is 4096
+  tokens and it cuts a longer prompt without a word, so an agent would lose the start of its
+  instructions or of the conversation. A bigger window uses more memory on the GPU (Ollama
+  offloads to the CPU, slower, when it does not fit); lower it on a small GPU, raise it for a model
+  and a machine that take it. For a hosted model set it to the model's real window.
 - Provider keys are read by the runtime from its environment (for example `OPENAI_API_KEY`), so
   export them before starting Orrery. Nothing is written to `session.toml`.
 - `ASTROMESH_MCP_ALLOW_LOOPBACK=1` lets the runtime call MCP servers on `127.0.0.1`/`::1`, which

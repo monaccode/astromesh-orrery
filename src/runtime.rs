@@ -47,6 +47,10 @@ pub struct AstromeshConfig {
     /// Provider and model of every bundled agent (`spec.model.primary`).
     pub model_provider: String,
     pub model_name: String,
+    /// The model's context window in tokens (`spec.model.primary.context_window`): the core trims
+    /// the history to it. With `ollama` it is also the `num_ctx` Ollama loads the model with, since
+    /// Ollama's own default (4096) silently truncates longer prompts.
+    pub context_window: u32,
 }
 
 impl Default for AstromeshConfig {
@@ -56,6 +60,7 @@ impl Default for AstromeshConfig {
             core: "astromesh[mcp,sqlite]==0.76.0".into(),
             model_provider: "ollama".into(),
             model_name: "llama3.1:8b".into(),
+            context_window: 16384,
         }
     }
 }
@@ -505,6 +510,15 @@ pub fn manifest(name: &str, cfg: &AstromeshConfig, memory: &Path) -> Result<Valu
         .ok_or_else(|| anyhow!("{name}: template has no spec.model.primary"))?;
     primary.insert("provider".into(), cfg.model_provider.clone().into());
     primary.insert("model".into(), cfg.model_name.clone().into());
+    primary.insert("context_window".into(), cfg.context_window.into());
+    if cfg.model_provider == "ollama" {
+        let params = primary
+            .entry("parameters")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("{name}: spec.model.primary.parameters is not a mapping"))?;
+        params.insert("num_ctx".into(), cfg.context_window.into());
+    }
 
     let memory = memory
         .to_str()
@@ -709,6 +723,31 @@ mod tests {
             assert_eq!(m["spec"]["model"]["primary"]["model"], "gpt-test");
         }
         assert!(manifest("nope", &cfg, &mem()).is_err());
+    }
+
+    /// The core cannot tell a local model's context window, and Ollama silently truncates a prompt
+    /// longer than its `num_ctx` (4096 by default): every manifest declares the window, and with
+    /// `ollama` also sends it as `num_ctx`.
+    #[test]
+    fn manifest_declares_context_window() {
+        assert_eq!(AstromeshConfig::default().context_window, 16384);
+        let ollama = AstromeshConfig {
+            context_window: 32768,
+            ..AstromeshConfig::default()
+        };
+        let openai = AstromeshConfig {
+            model_provider: "openai".into(),
+            ..ollama.clone()
+        };
+        for agent in AGENTS {
+            let primary = &manifest(agent, &ollama, &mem()).unwrap()["spec"]["model"]["primary"];
+            assert_eq!(primary["context_window"], 32768, "{agent}");
+            assert_eq!(primary["parameters"]["num_ctx"], 32768, "{agent}");
+
+            let primary = &manifest(agent, &openai, &mem()).unwrap()["spec"]["model"]["primary"];
+            assert_eq!(primary["context_window"], 32768, "{agent}");
+            assert!(primary.get("parameters").is_none(), "{agent}");
+        }
     }
 
     /// The model sees each tool as `orrery_<name>` (the core's `nombre_de_tool("orrery", name)`),
@@ -1128,6 +1167,13 @@ mod tests {
         // The core accepted the sqlite backend: it does not degrade it to "no memory".
         let log = fs::read_to_string(project.path().join(".orrery").join(LOG_FILE)).unwrap();
         assert!(!log.contains("SIN memoria"), "{log}");
+        // The core reads the declared window: it does not fall back to trimming by turns only.
+        assert_eq!(
+            reviewer["spec"]["model"]["primary"]["context_window"],
+            json!(cfg.context_window)
+        );
+        assert!(!log.contains("ventana de contexto"), "{log}");
+        assert!(!log.contains("will be ignored"), "{log}");
     }
 
     #[test]
