@@ -815,7 +815,12 @@ fn processes() -> Vec<Proc> {
         ])
         .output()
         .expect("listing processes");
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("process json");
+    // A command line with a lone UTF-16 surrogate (seen in the wild) comes out as a `\udXXX`
+    // escape that serde_json rejects; no field read here needs those characters.
+    let text = String::from_utf8_lossy(&out.stdout);
+    let surrogate = regex::Regex::new(r"\\u[dD][89a-fA-F][0-9a-fA-F]{2}").unwrap();
+    let text = surrogate.replace_all(&text, "?");
+    let v: serde_json::Value = serde_json::from_str(&text).expect("process json");
     v.as_array()
         .unwrap()
         .iter()

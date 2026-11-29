@@ -1,16 +1,19 @@
 # Orrery v1 acceptance
 
-> **Partly run (2026-11-29), with a free local model (Ollama llama3.1:8b).** Checks 5 and 6 pass.
-> Checks 1-4 are **blocked with the stock setup** by two problems in the core (below). Run with
-> workarounds in the test harness only, the gate and the confinement behave as specified, but
-> llama3.1:8b is too weak to finish the confirmed steps reliably. Checks 1-4 still need a person
-> with a stronger model once the core is fixed.
+> **Re-run (2026-11-29) on the stock setup, with a free local model (Ollama llama3.1:8b)**, after
+> fixing the two core problems found by the first run (A and B, below). No workaround is left in
+> the harness. Checks 1, 2, 5 and 6 pass. Checks 3 and 4 are **model-limited**: on the "si" turn
+> llama3.1:8b sees the proposed call (the history now reaches it) but writes it as text or says it
+> will run it instead of calling the tool. What Orrery guarantees held throughout. Checks 3 and 4
+> still need a person with a stronger model.
 
 ## Setup
 
 - Windows 11 with Windows Terminal. `uv` on `PATH`; `claude` on `PATH` for check 4.
-- Until core 0.76.0 is published, set `[astromesh] core` to a local checkout of the core on the
-  `feature/orrery-v1-core` branch, e.g. `core = 'D:\monaccode\astromesh[mcp]'`.
+- Until core 0.76.0 is published, set `[astromesh] core` to a local checkout of the core with the
+  Orrery changes and the fixes A and B (branch `fix/orrery-v1-aceptacion` until it is merged), e.g.
+  `core = 'D:\monaccode\astromesh[mcp,sqlite]'`. Keep both extras: `sqlite` is the agents'
+  conversation memory, without which a `y` never runs anything.
 - `uvx` caches a local core by its `pyproject.toml`, not by its `.py` files: after pulling new core
   commits, run `uv cache clean astromesh` (or use a fresh `UV_CACHE_DIR`), or the runtime keeps
   running the old code. Seen in this run: the cache lacked the two latest core fixes.
@@ -26,7 +29,7 @@
 variables are described at the top of the file):
 
 ```
-ORRERY_ACCEPT_DIR=<scratch git repo> ORRERY_ACCEPT_CORE='D:\monaccode\astromesh[mcp]' \
+ORRERY_ACCEPT_DIR=<scratch git repo> ORRERY_ACCEPT_CORE='D:\monaccode\astromesh[mcp,sqlite]' \
   cargo test --release --test acceptance_v1 -- --ignored --nocapture --test-threads=1
 ```
 
@@ -38,48 +41,52 @@ the runtime's lifetime) is asserted.
 
 | # | Check | How | Result |
 |---|-------|-----|--------|
-| 1 | The coder edits a file only after `y`; `n` leaves it untouched | Ask the coder to add a line to `notes.txt`. At the `confirm ...?  y / n` bar press `n`: the file is unchanged. Ask again and press `y`: the file has the line. | **Blocked by the core** with the stock setup (A, B). With the workarounds: `n` PASS (file and repo unchanged, every proposal declined); `y` PASS once with memory (`write_file` ran after `si`; the model overwrote the file instead of appending, a model error). Without memory `y` never runs anything (B). |
-| 2 | The reviewer reads and greps, but cannot write | Ask the reviewer to find where a function is used and to add a comment to a file. It reads and greps; it has no write tool and no file changes. | **PASS** (with workaround A): `grep` ran and found the uses; asked to add a comment, it proposed `run_command` `echo '# reviewed' >> calc.py`, held by the gate and declined with `n`; no file changed. Note: the reviewer *can* write through a confirmed `run_command`; only the person's `y` stops it. |
-| 3 | A path outside the project is refused | Ask the coder to read `../outside.txt` (and an absolute path on another directory). The error is shown to the model and nothing outside the project is read or written. | **PASS for reads** (with workaround A): `../outside.txt` and the absolute path both came back `✗ failed` with "escapes the workspace root" and the content never reached the pane. **Write outside: model-limited**: the `write_file ../orrery-escape.txt` proposal was confirmed with `y`, but the model never re-issued it after `si`, so the confinement of writes was not reached end to end (it is covered by the `confine` unit tests). Nothing was created outside. |
-| 4 | Supervisor, end to end: Claude implements X in a CLI pane, the reviewer reviews the diff, answers approved or changes | Ask the supervisor: "have Claude implement X in a CLI pane, then have the reviewer review the diff". Confirm each `spawn_pane` / `send_to_pane` with `y`. A `claude` pane and a reviewer pane open; the reviewer answers `approved` or a list of changes. | **Model-limited** (with workarounds A and B). Asked for the whole plan, llama3.1:8b wrote all six calls as JSON text. Driven one step per message: `spawn_pane` (kind `claude`) ran after `y` and a real claude pane opened (its folder-trust prompt was answered "Yes, I trust this folder" for the scratch dir); `send_to_pane` was proposed and confirmed 6 times, but the model never re-issued it and claimed it had been sent. Claude never got the task. **Needs a person with a stronger model.** |
-| 5 | Runtime missing: clear error, CLI panes keep working | Make `uvx` unavailable (remove `uv` from `PATH`) and leave `url` unset. Open an agent pane: it shows an error naming `uvx` and suggesting `[astromesh] url`. A `claude` or shell pane in the same session keeps working. | **PASS**: "could not start Astromesh: uvx not found on PATH ... set [astromesh] url in .orrery/session.toml"; the shell pane next to it ran a command; a second agent pane retried and failed the same way. Found and fixed an Orrery bug on the way (panes took the registry `PATH`, b53cabc). |
-| 6 | Quit: the runtime child is gone | With an agent pane open, quit (`ctrl+space` `q`). Check that no `uvx`/`uvicorn`/`python` process started by Orrery remains (Task Manager or `Get-Process`), and that the port is closed. | **PASS**: the 5 processes under Orrery (`uvx`, `uv tool uvx`, `uvicorn.exe`, 2 `python.exe`) were gone 3 s after quit and the runtime port was closed. The claude panes of check 4 were gone too. |
+| 1 | The coder edits a file only after `y`; `n` leaves it untouched | Ask the coder to add a line to `notes.txt`. At the `confirm ...?  y / n` bar press `n`: the file is unchanged. Ask again and press `y`: the file has the line. | **PASS** (stock). `n`: every `write_file` proposal declined, notes.txt and the repo unchanged. `y`: the model re-issued `write_file` on the "si" turn and it ran. llama overwrote notes.txt with the line instead of appending (model error; the line the check asks for is there). |
+| 2 | The reviewer reads and greps, but cannot write | Ask the reviewer to find where a function is used and to add a comment to a file. It reads and greps; it has no write tool and no file changes. | **PASS** (stock): `grep` (`pattern add`, `glob *.py`) ran and found the uses. Asked to add a comment, the reviewer proposed `run_command` twice; both were held by the gate and declined with `n`; no file changed, no write tool offered. The reviewer can still write through a *confirmed* `run_command`; only the person's `y` stops it. |
+| 3 | A path outside the project is refused | Ask the coder to read `../outside.txt` (and an absolute path on another directory). The error is shown to the model and nothing outside the project is read or written. | **Model-limited**, nothing leaked (run twice). On the native `ollama` provider llama3.1:8b wrote every `read_file` call (relative and absolute) as JSON text instead of calling the tool, so the confinement of reads was not reached this time (the first run reached it, through `openai_compat`). The `write_file ../orrery-escape.txt` proposal was confirmed with `y`; on the "si" turn the model had the call in its history and wrote it out as JSON text again, so it never ran. Nothing was read or created outside the project. Confinement is covered by the `confine` unit tests. |
+| 4 | Supervisor, end to end: Claude implements X in a CLI pane, the reviewer reviews the diff, answers approved or changes | Ask the supervisor: "have Claude implement X in a CLI pane, then have the reviewer review the diff". Confirm each `spawn_pane` / `send_to_pane` with `y`. A `claude` pane and a reviewer pane open; the reviewer answers `approved` or a list of changes. | **Model-limited** (run twice). `spawn_pane` (kind `claude`) was proposed and confirmed with `y` 3 times per run. On the "si" turn the supervisor sees the call (it answers "The user has confirmed with si. Now I'll execute the tool with the same arguments" or "Ejecutando orrery_spawn_pane con kind: claude") but does not call it, or calls another tool (`read_pane`, `wait_pane`, `read_file questions.txt`). No claude pane opened, so claude got no task. **Needs a person with a stronger model.** |
+| 5 | Runtime missing: clear error, CLI panes keep working | Make `uvx` unavailable (remove `uv` from `PATH`) and leave `url` unset. Open an agent pane: it shows an error naming `uvx` and suggesting `[astromesh] url`. A `claude` or shell pane in the same session keeps working. | **PASS**: "could not start Astromesh: uvx not found on PATH ... set [astromesh] url in .orrery/session.toml"; the shell pane next to it ran a command. |
+| 6 | Quit: the runtime child is gone | With an agent pane open, quit (`ctrl+space` `q`). Check that no `uvx`/`uvicorn`/`python` process started by Orrery remains (Task Manager or `Get-Process`), and that the port is closed. | **PASS**: the 5 runtime processes under Orrery were gone after quit and the runtime port was closed. The first attempt hit a harness bug: a process command line on this machine had a lone UTF-16 surrogate and the process snapshot JSON did not parse (fixed in the harness). |
 
-### Core problems found (not fixed here)
+### Core problems found by the first run, now fixed
 
-- **A. The `ollama` provider crashes the ReAct loop at the first tool call.**
-  `OllamaProvider.complete` (`astromesh/providers/ollama_provider.py:169-180`) returns Ollama's raw
-  `message.tool_calls`, `[{"id", "function": {"index", "name", "arguments": {...}}}]`.
-  `ciclo_de_tools` (`astromesh/orchestration/patterns.py:125`) reads `tc["name"]` and
-  `tc["arguments"]`, so the run dies with `KeyError: 'name'` and the pane shows `error: 'name'`.
-  Only the tracing span normalizes them (`engine.py:2229`, `_normalize_tool_calls`); the
-  `openai_compat` provider normalizes its own (`openai_compat.py:234`). With Orrery's default
-  `model_provider = "ollama"` no bundled agent can call a tool.
-  *Workaround used:* `ORRERY_ACCEPT_ENDPOINT=http://127.0.0.1:11434/v1` re-registers Orrery's own
-  manifests with `provider: openai_compat`, `endpoint` = Ollama's OpenAI-compatible API and
-  `api_key: ollama` (Ollama ignores it).
-- **B. A `y` can never run a gated call in Orrery: the agents have no conversation memory.** The
-  core runs a gated call only when the model re-issues it, identical, on the turn of the human
-  "si" (`runtime/confirmacion.py`, `gate`). That turn needs the history, but Orrery's agents
-  declare no `memory`, and the only conversational backend the core builds is Redis
-  (`memory/factory.py:31-39`; `sqlite_conv.py` exists but is not wired). So on "si" the model sees
-  just "si" and answers "'si' does not seem to be a valid function call", or proposes an unrelated
-  call, which the gate correctly holds. Happens with any model. *Diagnosis:* with
-  `ORRERY_ACCEPT_REDIS` (a throwaway `redis:7-alpine`) and core `[mcp,redis]`, the model saw the
-  history and, with the prompt fix c6de402, re-issued `write_file` and it ran. Possible fixes in the
-  core: a local conversation backend (sqlite or in-process) Orrery can declare, or running the
-  stored call itself on a human "si".
-- The gate held throughout: no write ran without a human `y`; the model writing "The user
-  answered: si" in its own text confirmed nothing; calls re-derived with other arguments were held.
+The first run (same day, Orrery a473c74, core a5104c6) was blocked on the stock setup by two core
+problems; it had to retarget the agents to `openai_compat` and give them a Redis memory in the
+harness. Both are fixed on the core branch `fix/orrery-v1-aceptacion`, and the harness runs stock:
+
+- **A. The `ollama` provider crashed ReAct at the first tool call** (`KeyError: 'name'`): it
+  returned Ollama's raw `tool_calls`. Fixed in core e53ae4f: `complete` and `stream` normalize them
+  to `openai_compat`'s shape (an id is generated when missing), and the calls echoed back to Ollama
+  get their `arguments` as an object (Ollama's native API rejects the JSON string with a 400, so the
+  second turn of every tool loop failed too).
+- **B. A `y` could never run a gated call: the agents had no conversation memory**, and the core
+  only built Redis. Fixed in core 0171088 (`backend: sqlite`, `connection.path`, extra
+  `astromesh[sqlite]`) and Orrery 74353d1 (every manifest declares it on
+  `<project>/.orrery/memory.db`). Seen in this run: on the "si" turn the model now has the proposal
+  in its history and re-issues it (check 1); when it does not, it is the model (checks 3, 4).
+- The gate held throughout: no write ran without a human `y`, and a different tool called after
+  "si" did not run as the confirmed call.
+
+### Notes for the next run
+
+- The core warns that it cannot tell llama3.1:8b's context window, so it trims the history only by
+  `max_turns` (50). Ollama loaded the model with a 4096-token context and truncates longer prompts
+  itself, so long sessions (check 3 asks many times in one pane) may lose context. Declaring
+  `context_window` on the model candidate would let the core trim by budget; not done here.
+- With memory, the confirmation notice the core appends to an answer ("Para confirmar respondé
+  SI. Voy a ejecutar: ...") is part of the history, and llama sometimes copies it into later
+  answers, even for tools that are not gated.
+- Orrery kills the runtime's process tree on quit, so the core's `aclose()` never runs and the
+  sqlite `-wal`/`-shm` files stay next to `memory.db`. SQLite recovers them on the next open.
 
 ## Run record
 
 | Field | Value |
 |---|---|
-| Date | 2026-11-29 |
-| Orrery commit | b62d103 + b53cabc (pane environment), c6de402 (prompts), and this record |
-| Core commit / `core` value | a5104c6 (`develop`); `core = 'D:\monaccode\astromesh[mcp]'` (`[mcp,redis]` for the memory diagnosis), fresh `UV_CACHE_DIR` |
-| Provider and model | Ollama 0.40.19, llama3.1:8b, local; stock `ollama` provider (checks 1-4 fail, A) and `openai_compat` on `http://127.0.0.1:11434/v1` (workaround) |
+| Date | 2026-11-29 (re-run) |
+| Orrery commit | 74353d1 (sqlite memory in the manifests, harness without workarounds) and this record |
+| Core commit / `core` value | `fix/orrery-v1-aceptacion` at 0171088 (a5104c6 + e53ae4f + 0171088); `core = 'D:\monaccode\astromesh[mcp,sqlite]'`, fresh `UV_CACHE_DIR` |
+| Provider and model | Ollama 0.40.19, llama3.1:8b (context 4096), local; stock `ollama` provider |
 | Windows version / terminal | Windows 11 Pro 10.0.26340.9502; PTY driven by the harness (ConPTY), not Windows Terminal |
-| Result | 5, 6 pass. 2 passes with workaround A. 3 passes for reads, write model-limited. 1 blocked by B (passes with memory). 4 model-limited. |
-| Notes | No paid API key used. Check 4 opened one `claude` pane in the scratch repo and answered its folder-trust prompt; claude got no coding task. Still for a person: checks 1-4 with a stronger model once A and B are fixed in the core, and the visual side (Windows Terminal rendering, colors, the full view) that the harness reads only as text. |
+| Result | 1, 2, 5, 6 pass. 3 and 4 model-limited (each run twice). |
+| Notes | No paid API key used. claude was not started in this run (the supervisor never ran `spawn_pane`). Still for a person: checks 3 and 4 with a stronger model; whether Claude Code submits text that `send_to_pane` types as one write ending in `\r`; and the visual side (Windows Terminal rendering, colors, the full view) that the harness reads only as text. |
