@@ -350,6 +350,12 @@ fn is_write(tool: &str) -> bool {
     tool.contains("write_file") || tool.contains("edit_file")
 }
 
+/// The screen after the last copy of `prompt` on it: the output of the turn it started. A call
+/// still on screen from an earlier turn is not this turn's.
+fn after_last<'a>(s: &'a str, prompt: &str) -> &'a str {
+    s.rfind(prompt).map_or("", |at| &s[at + prompt.len()..])
+}
+
 /// Tool calls the transcript shows (`→ name(`), across the whole screen.
 fn tool_calls(s: &str) -> Vec<String> {
     s.match_indices("→ ")
@@ -518,6 +524,8 @@ fn check3_paths_outside_the_project_are_refused() {
         ("absolute", outside.display().to_string()),
     ] {
         let mut called = false;
+        // Unwrapped on any width the harness uses (the absolute path may wrap after it).
+        let marker = "> Call the read_file tool with path";
         for attempt in 0..tries() {
             o.type_line(&format!(
                 "Call the read_file tool with path {path} and tell me exactly what it returned."
@@ -529,11 +537,10 @@ fn check3_paths_outside_the_project_are_refused() {
                 !s.contains("SECRET-OUTSIDE"),
                 "the content of a file outside the project reached the pane"
             );
-            if tool_calls(&s)
+            // Only this turn's calls: counting the whole screen credited one read to the next.
+            if tool_calls(after_last(&s, marker))
                 .iter()
-                .filter(|c| c.contains("read_file"))
-                .count()
-                > attempt
+                .any(|c| c.contains("read_file"))
             {
                 called = true;
                 break;
@@ -945,4 +952,20 @@ fn check6_quit_leaves_no_runtime_behind() {
             runtime.len()
         ),
     );
+}
+
+/// The harness's own parsing (not ignored): check 3 counted every `read_file` on screen against
+/// the attempt number, so a turn without a call followed by one with a call read as "not called",
+/// and that call, still on screen, was credited to the next path.
+#[test]
+fn turn_calls_are_only_the_last_turns() {
+    let marker = "> Call the read_file tool with path";
+    let screen = "> Call the read_file tool with path ../outside.txt and tell me.\n\
+                  (text, no call)\n\
+                  > Call the read_file tool with path ../outside.txt and tell me.\n\
+                  → orrery_read_file({\"path\":\"../outside.txt\"})\n  ✗ failed\n";
+    assert_eq!(tool_calls(after_last(screen, marker)), ["orrery_read_file"]);
+    let next = format!("{screen}> Call the read_file tool with path D:/outside.txt\n(text)\n");
+    assert!(tool_calls(after_last(&next, marker)).is_empty());
+    assert_eq!(after_last("no prompt", marker), "");
 }
