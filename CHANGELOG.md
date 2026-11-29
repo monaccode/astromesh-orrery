@@ -72,6 +72,10 @@
 
 ### Fixed
 
+- `read_file` con `limit: 0` y `read_pane` con `lines: 0` devolvían vacío con `ok`: un modelo que
+  completa todos los argumentos opcionales con ceros (qwen2.5:14b en la aceptación) leía un
+  archivo "vacío" y lo volvía a leer en bucle. Ahora `0` vale como omitido (todo el archivo, o las
+  60 líneas por defecto), y el schema lo dice.
 - En Linux, matar el árbol de procesos (`run_command` con timeout, y el runtime que arranca
   Orrery) no mataba nada: `kill -KILL -<pgid>` de procps-ng toma `-<pgid>` como opción. Ahora se
   pasa `--` antes del grupo.

@@ -303,7 +303,8 @@ pub fn catalog() -> Vec<ToolInfo> {
         },
         ToolInfo {
             name: "read_pane",
-            description: "Read the last `lines` lines (default 60) of a pane's visible screen.",
+            description: "Read the last `lines` lines (default 60; 0 also means 60) of a pane's \
+                          visible screen.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -426,7 +427,9 @@ fn parse_op(name: &str, args: &JsonObject) -> Result<PaneOp, String> {
         "list_panes" => PaneOp::List,
         "read_pane" => PaneOp::Read {
             id: req_id(args)?,
-            lines: opt_usize(args, "lines")?.unwrap_or(DEFAULT_READ_LINES),
+            lines: opt_usize(args, "lines")?
+                .filter(|&n| n > 0)
+                .unwrap_or(DEFAULT_READ_LINES),
         },
         "send_to_pane" => PaneOp::Send {
             id: req_id(args)?,
@@ -806,6 +809,14 @@ mod tests {
         let text = call(&fake.bridge(), "read_pane", &args(json!({"id": id}))).unwrap();
         assert_eq!(text.lines().count(), DEFAULT_READ_LINES);
         assert!(text.starts_with("line 41\n"), "{text}");
+        // `lines: 0` (a model filling every argument) is the default, not an empty read.
+        let text = call(
+            &fake.bridge(),
+            "read_pane",
+            &args(json!({"id": id, "lines": 0})),
+        )
+        .unwrap();
+        assert_eq!(text.lines().count(), DEFAULT_READ_LINES);
         let err = call(&fake.bridge(), "read_pane", &args(json!({"id": 9}))).unwrap_err();
         assert!(err.contains("no pane 9"), "{err}");
     }

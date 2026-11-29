@@ -211,13 +211,14 @@ fn workspace_catalog() -> Vec<ToolInfo> {
         ToolInfo {
             name: "read_file",
             description: "Read a UTF-8 text file in the workspace. `offset` skips that many \
-                          lines, `limit` caps the lines returned. Output is capped at 256 KiB.",
+                          lines, `limit` caps the lines returned (omit it or 0 for the whole file). Output is \
+                          capped at 256 KiB.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Path relative to the workspace root"},
                     "offset": {"type": "integer", "minimum": 0, "description": "Lines to skip"},
-                    "limit": {"type": "integer", "minimum": 0, "description": "Maximum lines"}
+                    "limit": {"type": "integer", "minimum": 0, "description": "Maximum lines; 0 or omitted: all"}
                 },
                 "required": ["path"]
             }),

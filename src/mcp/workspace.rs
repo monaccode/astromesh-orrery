@@ -156,7 +156,8 @@ fn canonical_root(root: &Path) -> Result<PathBuf, String> {
 }
 
 /// Reads a text file. `offset` is the number of lines to skip, `limit` the maximum
-/// number of lines to return. Output is capped at [`READ_MAX_BYTES`]. The file is
+/// number of lines to return (`0` like none: models fill optional arguments with zeros, and an
+/// empty read looks like an empty file). Output is capped at [`READ_MAX_BYTES`]. The file is
 /// streamed: skipped lines are read without being kept, and reading stops at the cap.
 pub fn read_file(
     root: &Path,
@@ -174,7 +175,7 @@ pub fn read_file(
     }
     let mut window = Vec::new();
     let mut capped = (&mut reader).take(READ_MAX_BYTES as u64 + 1);
-    for _ in 0..limit.unwrap_or(usize::MAX) {
+    for _ in 0..limit.filter(|&n| n > 0).unwrap_or(usize::MAX) {
         if capped.read_until(b'\n', &mut window).map_err(read_err)? == 0 {
             break;
         }
@@ -896,5 +897,24 @@ mod tests {
             "d/a.txt:2: two\nd/a.txt:3: three"
         );
         assert!(grep(&root, "(", None, None).is_err());
+    }
+
+    /// Small models fill every optional argument, `limit: 0` included: that reads the whole file,
+    /// not nothing (an empty `ok` looks like an empty file, and the model re-reads it in a loop).
+    #[test]
+    fn read_file_limit_zero_reads_everything() {
+        let (_d, root) = tmp();
+        write_file(
+            &root, "a.txt", "one
+two
+",
+        )
+        .unwrap();
+        assert_eq!(
+            read_file(&root, "a.txt", Some(0), Some(0)).unwrap(),
+            "one
+two
+"
+        );
     }
 }
