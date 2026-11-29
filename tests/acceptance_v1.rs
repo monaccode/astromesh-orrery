@@ -745,7 +745,8 @@ fn check4_supervisor_claude_then_reviewer() {
         o.focus(2, 0);
     }
     let s = o.screen().to_lowercase();
-    let verdict_seen = s.contains("approved") || s.contains("1. ");
+    // Only once the review was asked for: the supervisor's own text has "1. " lists too.
+    let verdict_seen = asked && (s.contains("approved") || s.contains("1. "));
     steps.push(("reviewer answered", verdict_seen));
     println!("check 4 steps: {steps:?}");
     let all = steps.iter().all(|(_, ok)| *ok);
