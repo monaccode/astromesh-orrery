@@ -72,6 +72,10 @@
 
 ### Fixed
 
+- `send_to_pane` no enviaba la tarea a Claude Code: escribía el texto y su Enter en una sola
+  escritura, Claude Code toma esa ráfaga como un pegado y el Enter como salto de línea, y la tarea
+  quedaba en su caja de entrada (aceptación v1). Ahora cada Enter va en su propia escritura, 100 ms
+  después del texto.
 - `read_file` con `limit: 0` y `read_pane` con `lines: 0` devolvían vacío con `ok`: un modelo que
   completa todos los argumentos opcionales con ceros (qwen2.5:14b en la aceptación) leía un
   archivo "vacío" y lo volvía a leer en bucle. Ahora `0` vale como omitido (todo el archivo, o las

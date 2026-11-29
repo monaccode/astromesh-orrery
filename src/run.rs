@@ -28,7 +28,7 @@ use crate::app::{Action, App, parse_leader};
 use crate::detect::{Activity, PaneState, pane_state};
 use crate::layout::{inner, pane_rects};
 use crate::mcp::McpServer;
-use crate::mcp::panes::{PaneBridge, PaneHost, PaneInfo, PaneRequest, PaneService, typed_bytes};
+use crate::mcp::panes::{PaneBridge, PaneHost, PaneInfo, PaneRequest, PaneService, type_text};
 use crate::pane::{Pane, PaneEvent, PaneId, Term};
 use crate::runtime::{AstromeshConfig, KillSwitch, Runtime as Astromesh};
 use crate::session::{PaneKind, PaneSpec, Session, Split, Tab, launch_for};
@@ -801,7 +801,7 @@ impl PaneHost for Runtime {
                 ..
             } => p.type_from_agent(text),
             Slot::Agent { .. } => Err(format!("agent pane {id} is not connected")),
-            _ => PaneHost::write(self, id, &typed_bytes(text)),
+            _ => type_text(self, id, text),
         }
     }
 

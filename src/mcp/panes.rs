@@ -98,7 +98,7 @@ pub trait PaneHost {
     /// Delivers `send_to_pane` text (newlines as `\n`). By default it is typed, each newline as
     /// Enter; a pane that takes text rather than keys (an agent pane) overrides this.
     fn send_text(&mut self, id: PaneId, text: &str) -> Result<(), String> {
-        self.write(id, &typed_bytes(text))
+        type_text(self, id, text)
     }
     /// Starts a new pane of `kind` (chatting with `agent`, for kind agent) and returns its id.
     fn spawn(&mut self, kind: PaneKind, agent: Option<String>) -> Result<PaneId, String>;
@@ -291,6 +291,39 @@ pub fn typed_bytes(text: &str) -> Vec<u8> {
     text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
 }
 
+/// How long an Enter waits after the write before it. A CLI that reads a burst of input as a
+/// paste (Claude Code) takes an Enter inside it as a newline and submits nothing; in the v1
+/// acceptance on Windows a gap of 30 to 300 ms submitted every time but once, a single write
+/// never.
+pub const ENTER_GAP: Duration = Duration::from_millis(100);
+
+/// [`typed_bytes`] split into the writes that type it: each run of text one write, each Enter
+/// a write of its own.
+pub fn typed_writes(text: &str) -> Vec<Vec<u8>> {
+    let mut writes = vec![];
+    for (i, line) in typed_bytes(text).split(|&b| b == b'\r').enumerate() {
+        if i > 0 {
+            writes.push(b"\r".to_vec());
+        }
+        if !line.is_empty() {
+            writes.push(line.to_vec());
+        }
+    }
+    writes
+}
+
+/// Types `text` into pane `id`: the text, and each Enter on its own write [`ENTER_GAP`] later.
+/// Blocks the caller for the gaps (one per newline).
+pub fn type_text<H: PaneHost + ?Sized>(host: &mut H, id: PaneId, text: &str) -> Result<(), String> {
+    for write in typed_writes(text) {
+        if write == b"\r" {
+            std::thread::sleep(ENTER_GAP);
+        }
+        host.write(id, &write)?;
+    }
+    Ok(())
+}
+
 /// The pane tools, for [`super::tool_catalog`].
 pub fn catalog() -> Vec<ToolInfo> {
     vec![
@@ -317,7 +350,8 @@ pub fn catalog() -> Vec<ToolInfo> {
         },
         ToolInfo {
             name: "send_to_pane",
-            description: "Type `text` into a running pane as keystrokes; each newline is Enter.",
+            description: "Type `text` into a running pane as keystrokes; each newline is Enter \
+                          (end the text with a newline to submit it).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -510,6 +544,8 @@ mod tests {
         state: PaneState,
         last_output: Instant,
         typed: Vec<u8>,
+        /// Each write on its own, with when it arrived.
+        writes: Vec<(Instant, Vec<u8>)>,
     }
 
     /// The panes a fake loop owns; the test reaches in to change them between ticks.
@@ -530,6 +566,7 @@ mod tests {
                     state,
                     last_output: Instant::now(),
                     typed: vec![],
+                    writes: vec![],
                 },
             );
             self.next_id
@@ -560,6 +597,7 @@ mod tests {
         fn write(&mut self, id: PaneId, bytes: &[u8]) -> Result<(), String> {
             let p = self.panes.get_mut(&id).ok_or("no such pane")?;
             p.typed.extend_from_slice(bytes);
+            p.writes.push((Instant::now(), bytes.to_vec()));
             Ok(())
         }
 
@@ -680,6 +718,32 @@ mod tests {
             fake.with(|h| h.panes[&id].typed.clone()),
             b"echo a\recho b\r"
         );
+    }
+
+    /// Claude Code takes a burst of input as a paste, and an Enter inside it as a newline: the
+    /// task `send_to_pane` typed stayed in its input box (v1 acceptance). Every Enter is its own
+    /// write, `ENTER_GAP` after the text before it.
+    #[test]
+    fn send_types_each_enter_as_its_own_write_after_a_gap() {
+        let mut host = FakeHost::default();
+        let id = host.add("$ ", PaneState::Running);
+        let fake = FakeLoop::start(host);
+        call(
+            &fake.bridge(),
+            "send_to_pane",
+            &args(json!({"id": id, "text": "echo a\n\necho b\n"})),
+        )
+        .unwrap();
+        let writes = fake.with(|h| h.panes[&id].writes.clone());
+        let bytes: Vec<&[u8]> = writes.iter().map(|(_, b)| b.as_slice()).collect();
+        assert_eq!(bytes, [&b"echo a"[..], b"\r", b"\r", b"echo b", b"\r"]);
+        for pair in writes.windows(2) {
+            if pair[1].1 == b"\r" {
+                assert!(pair[1].0 - pair[0].0 >= ENTER_GAP, "{bytes:?}");
+            }
+        }
+        assert_eq!(typed_writes("no newline"), [b"no newline".to_vec()]);
+        assert!(typed_writes("").is_empty());
     }
 
     #[test]
