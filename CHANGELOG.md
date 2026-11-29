@@ -120,6 +120,14 @@
   `confirmacion_requerida`, la persona contesta "si" o "no", y tras "si" hay que repetir la misma
   tool con exactamente los mismos argumentos (el core solo la ejecuta así). Sin esto un modelo chico
   (llama3.1:8b) contestaba el "si" con texto y la escritura confirmada nunca corría.
+- Una llamada confirmada con `y` nunca corría: el core la ejecuta solo si el modelo la vuelve a
+  pedir en el turno del "si", y los agentes de Orrery corrían sin memoria conversacional, así que
+  en ese turno el modelo veía solo "si". Ahora cada manifiesto declara
+  `memory.conversational` con `backend: sqlite` y `connection.path` = `<proyecto>/.orrery/memory.db`
+  (ruta absoluta, un solo archivo; cada panel es su propia sesión), inyectado al registrar, no
+  escrito en las plantillas. `core` por defecto pasa a `astromesh[mcp,sqlite]==0.76.0`, y
+  `register_agents` recibe el proyecto. Necesita el core con el backend sqlite
+  (`fix/orrery-v1-aceptacion`).
 
 ## [0.0.1] - 2026-11-27
 

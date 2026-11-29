@@ -147,7 +147,7 @@ fn link_up(
     let mcp = McpServer::start(project.to_path_buf(), Some(PaneBridge(bridge)))
         .context("starting Orrery's MCP server")?;
     let runtime = Astromesh::connect_watched(cfg, project, kill)?;
-    let agents = runtime.register_agents(&mcp, cfg)?;
+    let agents = runtime.register_agents(&mcp, cfg, project)?;
     Ok((
         Linked {
             mcp,

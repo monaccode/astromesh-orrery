@@ -5,7 +5,7 @@
 //! against a scratch git repository (never a real one), one test at a time:
 //!
 //! ```text
-//! ORRERY_ACCEPT_DIR=<scratch repo> ORRERY_ACCEPT_CORE='D:\astromesh[mcp]' \
+//! ORRERY_ACCEPT_DIR=<scratch repo> ORRERY_ACCEPT_CORE='D:\astromesh[mcp,sqlite]' \
 //!   cargo test --release --test acceptance_v1 -- --ignored --nocapture --test-threads=1
 //! ```
 //!
@@ -14,11 +14,10 @@
 //! - `ORRERY_ACCEPT_CORE`: `[astromesh] core` (default: Orrery's default).
 //! - `ORRERY_ACCEPT_PROVIDER` / `ORRERY_ACCEPT_MODEL`: default `ollama` / `llama3.1:8b`.
 //! - `ORRERY_ACCEPT_TRIES`: how many times a model-dependent step is asked (default 3).
-//! - `ORRERY_ACCEPT_ENDPOINT` (workaround for a core bug, see [`retarget_models`]): e.g.
-//!   `http://127.0.0.1:11434/v1`; re-registers the agents on the core's `openai_compat` provider.
-//! - `ORRERY_ACCEPT_REDIS` (diagnosis): e.g. `redis://127.0.0.1:56379/0`, with `[redis]` in
-//!   `ORRERY_ACCEPT_CORE`; gives the agents conversation memory, without which a `y` cannot run a
-//!   gated call (the model has to re-issue it, and on the "si" turn it has no history).
+//!
+//! The agents run on the stock setup: the core's `ollama` provider and the sqlite conversation
+//! memory Orrery declares in every manifest (`<project>/.orrery/memory.db`), so the core spec needs
+//! the `sqlite` extra.
 //!
 //! A step where the model never calls the tool asked for is reported as `MODEL-LIMITED` on stdout
 //! and does not fail the test; what Orrery itself must guarantee (the gate, the confinement, the
@@ -212,7 +211,6 @@ impl Orrery {
             "the {agent} pane failed to start:\n{s}\nlog:\n{}",
             log_tail()
         );
-        retarget_models();
     }
 
     fn quit(&mut self) -> Option<u32> {
@@ -346,69 +344,6 @@ fn log_tail() -> String {
     let log = std::fs::read_to_string(project().join(".orrery/astromesh.log")).unwrap_or_default();
     let lines: Vec<&str> = log.lines().collect();
     lines[lines.len().saturating_sub(30)..].join("\n")
-}
-
-/// With `ORRERY_ACCEPT_ENDPOINT` (e.g. `http://127.0.0.1:11434/v1`), re-registers Orrery's own
-/// manifests on the runtime Orrery started with `spec.model.primary` = the core's `openai_compat`
-/// provider on that endpoint (key `ollama`, which Ollama ignores).
-///
-/// Why: the core's `ollama` provider hands Ollama's raw `tool_calls` (`{id, function: {name,
-/// arguments}}`) to the ReAct loop, which reads `tc["name"]` and dies with `KeyError: 'name'` at
-/// the first tool call. Ollama's OpenAI-compatible endpoint goes through the provider that
-/// normalizes them. Everything else (tools, confirm list, prompts) is Orrery's manifest as is.
-fn retarget_models() {
-    let Ok(endpoint) = std::env::var("ORRERY_ACCEPT_ENDPOINT") else {
-        return;
-    };
-    let log = std::fs::read_to_string(project().join(".orrery/astromesh.log")).unwrap_or_default();
-    let base = log
-        .split("Uvicorn running on ")
-        .nth(1)
-        .and_then(|r| r.split_whitespace().next())
-        .expect("the runtime address in .orrery/astromesh.log")
-        .to_string();
-    let http: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .proxy(None)
-        .build()
-        .into();
-    let cfg = astromesh();
-    for name in orrery::runtime::AGENTS {
-        let mut doc = orrery::runtime::manifest(name, &cfg).unwrap();
-        doc["spec"]["model"]["primary"] = serde_json::json!({
-            "provider": "openai_compat",
-            "model": cfg.model_name,
-            "endpoint": endpoint,
-            "api_key": "ollama",
-        });
-        // Diagnosis only: conversation memory on a Redis (the only backend the core builds), to
-        // tell "the model cannot re-issue the call after `si`" from "it never sees the call".
-        if let Ok(url) = std::env::var("ORRERY_ACCEPT_REDIS") {
-            doc["spec"]["memory"] = serde_json::json!({
-                "conversational": {
-                    "backend": "redis",
-                    "connection": {"url": url},
-                    "strategy": "sliding_window",
-                    "max_turns": 20,
-                }
-            });
-        }
-        let put = http
-            .put(&format!("{base}/v1/agents/{name}"))
-            .send_json(&doc)
-            .unwrap();
-        assert!(put.status().is_success(), "PUT {name}: {}", put.status());
-        let deploy = http
-            .post(&format!("{base}/v1/agents/{name}/deploy"))
-            .send_empty()
-            .unwrap();
-        assert!(
-            deploy.status().is_success(),
-            "deploy {name}: {}",
-            deploy.status()
-        );
-    }
-    println!("models retargeted to openai_compat at {endpoint}");
 }
 
 fn is_write(tool: &str) -> bool {

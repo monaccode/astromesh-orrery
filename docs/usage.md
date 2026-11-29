@@ -112,7 +112,7 @@ of `.orrery/astromesh.log`, and the next agent pane tries again.
 ```toml
 [astromesh]
 url = "http://127.0.0.1:8000"          # optional: use a running runtime instead of starting one
-core = "astromesh[mcp]==0.76.0"        # what `uvx --from` installs: a package spec or a local path
+core = "astromesh[mcp,sqlite]==0.76.0" # what `uvx --from` installs: a package spec or a local path
 model_provider = "ollama"              # provider of every bundled agent
 model_name = "llama3.1:8b"             # model of every bundled agent
 ```
@@ -126,8 +126,12 @@ model_name = "llama3.1:8b"             # model of every bundled agent
   an error naming it. Every run hands the runtime the MCP server's token, and with it the project's
   files and shell, so Orrery only talks to a runtime on the same machine.
 - **Until 0.76.0 is published**, the default `core` cannot be installed. Set `core` to a local
-  checkout of the Astromesh core that has the Orrery changes (for example `core = 'D:\monaccode\astromesh[mcp]'`),
+  checkout of the Astromesh core that has the Orrery changes (for example `core = 'D:\monaccode\astromesh[mcp,sqlite]'`),
   or set `url` to a runtime you already run, started with `ASTROMESH_MCP_ALLOW_LOOPBACK=1`.
+- The `sqlite` extra is the agents' conversation memory. Orrery declares it in every manifest it
+  registers, in one file, `.orrery/memory.db` (each pane is its own session). Without it the
+  runtime runs the agents with no history: on your `y` the model no longer sees the call it
+  proposed, so nothing runs. A custom `core` must keep both extras.
 - Provider keys are read by the runtime from its environment (for example `OPENAI_API_KEY`), so
   export them before starting Orrery. Nothing is written to `session.toml`.
 - `ASTROMESH_MCP_ALLOW_LOOPBACK=1` lets the runtime call MCP servers on `127.0.0.1`/`::1`, which

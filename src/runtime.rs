@@ -26,6 +26,9 @@ pub const AGENTS: [&str; 3] = ["orrery-coder", "orrery-reviewer", "orrery-superv
 
 /// Where a runtime Orrery starts writes its output, under `<project>/.orrery/`.
 const LOG_FILE: &str = "astromesh.log";
+/// The conversation memory of every bundled agent, under `<project>/.orrery/`. One file: the
+/// runtime separates sessions by `session_id`, and every pane opens its own.
+const MEMORY_DB: &str = "memory.db";
 /// The config tree of a runtime Orrery starts, under `<project>/.orrery/`.
 const RUNTIME_CONFIG_DIR: &str = "runtime-config";
 /// How long a started runtime has to answer `GET /v1/agents` (the first `uvx` run installs).
@@ -50,7 +53,7 @@ impl Default for AstromeshConfig {
     fn default() -> Self {
         AstromeshConfig {
             url: None,
-            core: "astromesh[mcp]==0.76.0".into(),
+            core: "astromesh[mcp,sqlite]==0.76.0".into(),
             model_provider: "ollama".into(),
             model_name: "llama3.1:8b".into(),
         }
@@ -167,13 +170,19 @@ impl Runtime {
     /// Registers and deploys the bundled agents; returns their names. Each manifest is POSTed,
     /// replaced with PUT when the runtime answers 409, then deployed, which is where the
     /// runtime validates it. The supervisor needs the pane tools: without them it is skipped.
-    pub fn register_agents(&self, mcp: &McpServer, cfg: &AstromeshConfig) -> Result<Vec<String>> {
+    pub fn register_agents(
+        &self,
+        mcp: &McpServer,
+        cfg: &AstromeshConfig,
+        project: &Path,
+    ) -> Result<Vec<String>> {
+        let memory = memory_db(project)?;
         let mut registered = vec![];
         for name in AGENTS {
             if name == "orrery-supervisor" && !mcp.serves_panes() {
                 continue;
             }
-            let body = manifest(name, cfg)?;
+            let body = manifest(name, cfg, &memory)?;
             let (mut status, mut text) = self.send("POST", "/v1/agents", Some(&body))?;
             if status == 409 {
                 (status, text) = self.send("PUT", &format!("/v1/agents/{name}"), Some(&body))?;
@@ -471,10 +480,21 @@ fn template(name: &str) -> Option<&'static str> {
     }
 }
 
-/// The manifest of bundled agent `name`: its YAML template with the model from `cfg`, and the
-/// `orrery` MCP tool entry's `tools[]` (names in the template) expanded from Orrery's tool
-/// catalog, every writing tool listed in `confirm`.
-pub fn manifest(name: &str, cfg: &AstromeshConfig) -> Result<Value> {
+/// `<project>/.orrery/memory.db`, absolute: the runtime runs in another directory.
+pub fn memory_db(project: &Path) -> Result<std::path::PathBuf> {
+    let project = dunce::canonicalize(project)
+        .with_context(|| format!("project {} is not accessible", project.display()))?;
+    Ok(project.join(".orrery").join(MEMORY_DB))
+}
+
+/// The manifest of bundled agent `name`: its YAML template with the model from `cfg`, the
+/// conversation memory in the sqlite file `memory`, and the `orrery` MCP tool entry's `tools[]`
+/// (names in the template) expanded from Orrery's tool catalog, every writing tool listed in
+/// `confirm`.
+///
+/// The memory is what makes a confirmation work: the core runs a gated call only when the model
+/// re-issues it on the "si" turn, and without the previous turn the model has nothing to repeat.
+pub fn manifest(name: &str, cfg: &AstromeshConfig, memory: &Path) -> Result<Value> {
     let text = template(name).ok_or_else(|| anyhow!("unknown Orrery agent `{name}`"))?;
     let mut doc: Value =
         serde_yaml::from_str(text).with_context(|| format!("parsing the {name} template"))?;
@@ -485,6 +505,18 @@ pub fn manifest(name: &str, cfg: &AstromeshConfig) -> Result<Value> {
         .ok_or_else(|| anyhow!("{name}: template has no spec.model.primary"))?;
     primary.insert("provider".into(), cfg.model_provider.clone().into());
     primary.insert("model".into(), cfg.model_name.clone().into());
+
+    let memory = memory
+        .to_str()
+        .ok_or_else(|| anyhow!("the memory path {} is not UTF-8", memory.display()))?;
+    let spec = doc
+        .pointer_mut("/spec")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| anyhow!("{name}: template has no spec"))?;
+    spec.insert(
+        "memory".into(),
+        json!({"conversational": {"backend": "sqlite", "connection": {"path": memory}}}),
+    );
 
     let entry = doc
         .pointer_mut("/spec/tools")
@@ -528,6 +560,11 @@ mod tests {
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
 
+    /// A memory file for the manifests of tests that do not look at it.
+    fn mem() -> std::path::PathBuf {
+        std::env::temp_dir().join("orrery-test-memory.db")
+    }
+
     fn orrery_entry(manifest: &Value) -> &Value {
         manifest["spec"]["tools"]
             .as_array()
@@ -550,7 +587,7 @@ mod tests {
     #[test]
     fn every_prompt_explains_si_and_no() {
         for name in AGENTS {
-            let doc = manifest(name, &AstromeshConfig::default()).unwrap();
+            let doc = manifest(name, &AstromeshConfig::default(), &mem()).unwrap();
             let system = doc["spec"]["prompts"]["system"].as_str().unwrap();
             for needle in [
                 "confirmacion_requerida",
@@ -596,7 +633,7 @@ mod tests {
         ];
         let catalog = tool_catalog(true);
         for (agent, names) in expected {
-            let m = manifest(agent, &AstromeshConfig::default()).unwrap();
+            let m = manifest(agent, &AstromeshConfig::default(), &mem()).unwrap();
             assert_eq!(m["metadata"]["name"], agent);
             let entry = orrery_entry(&m);
             assert_eq!(entry["connection"], "orrery");
@@ -630,6 +667,35 @@ mod tests {
         }
     }
 
+    /// Every agent keeps its conversation in the one sqlite file of the project, by absolute path
+    /// (the runtime does not run in the project). Injected here, not written in the templates.
+    #[test]
+    fn manifest_declares_sqlite_memory_in_the_project() {
+        let project = tempfile::tempdir().unwrap();
+        let db = memory_db(project.path()).unwrap();
+        assert!(db.is_absolute(), "{}", db.display());
+        assert_eq!(
+            db,
+            dunce::canonicalize(project.path())
+                .unwrap()
+                .join(".orrery")
+                .join("memory.db")
+        );
+        for agent in AGENTS {
+            assert!(!template(agent).unwrap().contains("memory"), "{agent}");
+            let m = manifest(agent, &AstromeshConfig::default(), &db).unwrap();
+            assert_eq!(
+                m["spec"]["memory"],
+                json!({"conversational": {
+                    "backend": "sqlite",
+                    "connection": {"path": db.to_str().unwrap()},
+                }}),
+                "{agent}"
+            );
+        }
+        assert!(AstromeshConfig::default().core.contains("[mcp,sqlite]"));
+    }
+
     #[test]
     fn manifest_injects_model() {
         let cfg = AstromeshConfig {
@@ -638,11 +704,11 @@ mod tests {
             ..AstromeshConfig::default()
         };
         for agent in AGENTS {
-            let m = manifest(agent, &cfg).unwrap();
+            let m = manifest(agent, &cfg, &mem()).unwrap();
             assert_eq!(m["spec"]["model"]["primary"]["provider"], "openai");
             assert_eq!(m["spec"]["model"]["primary"]["model"], "gpt-test");
         }
-        assert!(manifest("nope", &cfg).is_err());
+        assert!(manifest("nope", &cfg, &mem()).is_err());
     }
 
     /// The model sees each tool as `orrery_<name>` (the core's `nombre_de_tool("orrery", name)`),
@@ -652,7 +718,7 @@ mod tests {
         let registered = regex::Regex::new(r"\borrery_\w+").unwrap();
         let catalog = tool_catalog(true);
         for agent in AGENTS {
-            let m = manifest(agent, &AstromeshConfig::default()).unwrap();
+            let m = manifest(agent, &AstromeshConfig::default(), &mem()).unwrap();
             let prompt = m["spec"]["prompts"]["system"].as_str().unwrap();
             let has: Vec<String> = orrery_entry(&m)["tools"]
                 .as_array()
@@ -677,7 +743,8 @@ mod tests {
                 );
             }
         }
-        let supervisor = manifest("orrery-supervisor", &AstromeshConfig::default()).unwrap();
+        let supervisor =
+            manifest("orrery-supervisor", &AstromeshConfig::default(), &mem()).unwrap();
         let prompt = supervisor["spec"]["prompts"]["system"].as_str().unwrap();
         assert!(prompt.contains("orrery_spawn_pane"), "{prompt}");
     }
@@ -933,7 +1000,7 @@ mod tests {
         };
         let runtime =
             connect_in(&cfg, project.path(), None, empty_path().path().as_os_str()).unwrap();
-        let names = runtime.register_agents(&mcp, &cfg).unwrap();
+        let names = runtime.register_agents(&mcp, &cfg, project.path()).unwrap();
         assert_eq!(names, AGENTS);
         let seen = seen.lock().unwrap();
         let calls: Vec<(&str, &str)> = seen[1..]
@@ -950,7 +1017,10 @@ mod tests {
         assert_eq!(calls, expected);
         // POST and PUT carry the full manifest; the token never appears in it.
         let put: Value = serde_json::from_str(&seen[2].2).unwrap();
-        assert_eq!(put, manifest(AGENTS[0], &cfg).unwrap());
+        assert_eq!(
+            put,
+            manifest(AGENTS[0], &cfg, &memory_db(project.path()).unwrap()).unwrap()
+        );
         assert!(seen.iter().all(|(_, _, body)| !body.contains(&mcp.token)));
     }
 
@@ -969,7 +1039,7 @@ mod tests {
         };
         let runtime =
             connect_in(&cfg, project.path(), None, empty_path().path().as_os_str()).unwrap();
-        let Err(e) = runtime.register_agents(&mcp, &cfg) else {
+        let Err(e) = runtime.register_agents(&mcp, &cfg, project.path()) else {
             panic!("a rejected deploy must fail");
         };
         let msg = format!("{e:#}");
@@ -987,7 +1057,7 @@ mod tests {
         };
         let runtime =
             connect_in(&cfg, project.path(), None, empty_path().path().as_os_str()).unwrap();
-        let names = runtime.register_agents(&mcp, &cfg).unwrap();
+        let names = runtime.register_agents(&mcp, &cfg, project.path()).unwrap();
         assert_eq!(names, ["orrery-coder", "orrery-reviewer"]);
     }
 
@@ -1012,20 +1082,20 @@ mod tests {
     }
 
     /// Starts the real core with `uvx` and registers the agents. Needs `uv` and a core with
-    /// Tasks 1–3: `ORRERY_CORE=D:\monaccode\astromesh` (the `[mcp]` extra is added here).
+    /// Tasks 1–3: `ORRERY_CORE=D:\monaccode\astromesh` (the `[mcp,sqlite]` extras are added here).
     #[test]
     #[ignore = "needs uv and a local Astromesh core (ORRERY_CORE)"]
     fn registers_on_real_core() {
         let core = std::env::var("ORRERY_CORE").expect("ORRERY_CORE = path to the core");
         let project = tempfile::tempdir().unwrap();
         let cfg = AstromeshConfig {
-            core: format!("{core}[mcp]"),
+            core: format!("{core}[mcp,sqlite]"),
             ..AstromeshConfig::default()
         };
         let path = std::env::var_os("PATH").unwrap_or_default();
         let runtime = connect_in(&cfg, project.path(), None, &path).unwrap();
         let mcp = mcp_with_panes(project.path());
-        let names = runtime.register_agents(&mcp, &cfg).unwrap();
+        let names = runtime.register_agents(&mcp, &cfg, project.path()).unwrap();
         assert_eq!(names, AGENTS);
 
         // Only Orrery's agents: not the examples bundled with the core.
@@ -1050,6 +1120,14 @@ mod tests {
         assert_eq!(listed, AGENTS);
         let reviewer = get("/v1/agents/orrery-reviewer");
         assert_eq!(orrery_entry(&reviewer)["confirm"], json!(["run_command"]));
+        let db = memory_db(project.path()).unwrap();
+        assert_eq!(
+            reviewer["spec"]["memory"]["conversational"]["connection"]["path"],
+            json!(db.to_str().unwrap())
+        );
+        // The core accepted the sqlite backend: it does not degrade it to "no memory".
+        let log = fs::read_to_string(project.path().join(".orrery").join(LOG_FILE)).unwrap();
+        assert!(!log.contains("SIN memoria"), "{log}");
     }
 
     #[test]
