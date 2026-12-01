@@ -765,11 +765,13 @@ mod tests {
         assert_eq!(lines.len(), GREP_MAX_MATCHES + 1);
         assert_eq!(*lines.last().unwrap(), TRUNCATED);
         let first = lines[0];
-        assert!(first.starts_with("a.txt:1: "), "{first}");
+        // The walk order is up to the filesystem: either file may come first.
+        let prefix = &first[..first.find(": ").map_or(0, |i| i + 2)];
+        assert!(prefix == "a.txt:1: " || prefix == "b.txt:1: ", "{first}");
         assert!(first.ends_with('…'), "{first}");
         assert_eq!(
             first.chars().count(),
-            "a.txt:1: ".len() + GREP_MAX_LINE_CHARS + 1
+            prefix.len() + GREP_MAX_LINE_CHARS + 1
         );
         // 500 clipped lines, not 2,000 lines of 2,000 chars.
         assert!(out.len() < GREP_MAX_MATCHES * (GREP_MAX_LINE_CHARS + 32));

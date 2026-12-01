@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-29
+
 ### Added
 
 - Servidor MCP local (`orrery::mcp`): streamable HTTP en `http://127.0.0.1:<puerto efímero>/mcp`
