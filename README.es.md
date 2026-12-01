@@ -8,9 +8,9 @@
 
 *[Read in English](https://github.com/monaccode/astromesh-orrery/blob/main/README.md)*
 
-> **Estado: v1 en progreso: multiplexor y paneles de agentes Astromesh, se compila desde el código.**
-> El diseño está en [docs/design.es.md](docs/design.es.md); todavía no hay release publicada. El
-> checklist de aceptación de la v1 está en [docs/v1-acceptance.md](docs/v1-acceptance.md) (en inglés).
+> **Estado: v1 publicada como 0.1.0 (multiplexor y paneles de agentes Astromesh, requiere astromesh 0.76.0).**
+> El diseño está en [docs/design.es.md](docs/design.es.md); el checklist de aceptación de la v1 está
+> en [docs/v1-acceptance.md](docs/v1-acceptance.md) (en inglés).
 
 Un orrery es la maqueta mecánica del sistema solar: muchos cuerpos moviéndose a la vez, todos
 engranados al mismo centro. Orrery es un multiplexor de terminal para agentes de código, al estilo
@@ -31,7 +31,7 @@ espera: una tarea se puede repartir como "Claude implementa, un agente nativo re
 ## Uso
 
 ```
-cargo install --git https://github.com/monaccode/astromesh-orrery --branch develop
+cargo install --git https://github.com/monaccode/astromesh-orrery --tag v0.1.0
 orrery            # o: orrery -C <directorio del proyecto>
 ```
 
