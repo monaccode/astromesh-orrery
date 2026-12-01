@@ -7,6 +7,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crate::detect::PaneState;
 use crate::keys::encode_key;
 use crate::pane::PaneId;
+use crate::runtime::AGENTS;
 use crate::session::{PaneKind, Split};
 
 pub struct TabState {
@@ -21,12 +22,21 @@ pub enum Mode {
     Normal,
     Leader,
     PickKind,
+    PickAgent,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
     Send(PaneId, Vec<u8>),
-    Spawn { tab: usize, kind: PaneKind },
+    Spawn {
+        tab: usize,
+        kind: PaneKind,
+    },
+    /// Opens a pane chatting with Astromesh agent `agent`.
+    SpawnAgent {
+        tab: usize,
+        agent: String,
+    },
     Close(PaneId),
     NewTab,
     Save,
@@ -158,6 +168,10 @@ impl App {
             }
             Mode::PickKind => {
                 self.mode = Mode::Normal;
+                if key.code == KeyCode::Char('4') {
+                    self.mode = Mode::PickAgent;
+                    return vec![Action::Redraw];
+                }
                 let kind = match key.code {
                     KeyCode::Char('1') => Some(PaneKind::Claude),
                     KeyCode::Char('2') => Some(PaneKind::Codex),
@@ -169,6 +183,20 @@ impl App {
                     out.push(Action::Spawn {
                         tab: self.active,
                         kind,
+                    });
+                }
+                out.push(Action::Redraw);
+                out
+            }
+            Mode::PickAgent => {
+                self.mode = Mode::Normal;
+                let mut out = Vec::new();
+                if let KeyCode::Char(c @ '1'..='9') = key.code
+                    && let Some(agent) = AGENTS.get(c as usize - '1' as usize)
+                {
+                    out.push(Action::SpawnAgent {
+                        tab: self.active,
+                        agent: (*agent).to_string(),
                     });
                 }
                 out.push(Action::Redraw);
@@ -383,6 +411,26 @@ mod tests {
             tab: 0,
             kind: PaneKind::Codex
         }));
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn leader_n_4_2_spawns_reviewer_agent() {
+        let mut app = app_with(1);
+        lead(&mut app, 'n');
+        assert_eq!(app.handle_key(key('4'), &running), vec![Action::Redraw]);
+        assert_eq!(app.mode, Mode::PickAgent);
+        let out = app.handle_key(key('2'), &running);
+        assert!(out.contains(&Action::SpawnAgent {
+            tab: 0,
+            agent: "orrery-reviewer".into()
+        }));
+        assert_eq!(app.mode, Mode::Normal);
+        // Anything else cancels the pick.
+        lead(&mut app, 'n');
+        app.handle_key(key('4'), &running);
+        let out = app.handle_key(key('7'), &running);
+        assert!(!out.iter().any(|a| matches!(a, Action::SpawnAgent { .. })));
         assert_eq!(app.mode, Mode::Normal);
     }
 

@@ -20,6 +20,7 @@ fn spec(kind: PaneKind) -> PaneSpec {
         args: vec![],
         cwd: None,
         label: None,
+        agent: None,
     }
 }
 

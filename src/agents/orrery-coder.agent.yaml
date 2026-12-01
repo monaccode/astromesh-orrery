@@ -1,0 +1,40 @@
+# Orrery's coder agent. Orrery fills in, at registration:
+#   spec.model.primary.provider / model  <- [astromesh] model_provider / model_name
+#   spec.model.primary.context_window    <- [astromesh] context_window (also num_ctx on ollama)
+#   the orrery tool's tools[]           <- description and input_schema from Orrery's tool catalog
+#   the orrery tool's confirm           <- every tool that writes
+apiVersion: astromesh/v1
+kind: Agent
+metadata:
+  name: orrery-coder
+  version: "1.0.0"
+spec:
+  identity:
+    display_name: "Orrery coder"
+    description: "Edits the project and runs commands in it"
+  model:
+    primary: {}
+  prompts:
+    system: |
+      You are a coding agent working inside a software project.
+      Read the code before you change it. Make the smallest change that does the job.
+      Use the tools to read, search, edit and write files, and to run commands such as
+      builds and tests. Run the tests after a change and report what you ran and the result.
+      Every write and every command waits for the user to confirm it: the call returns
+      `confirmacion_requerida` and the user answers "si" (yes) or "no". After "si", call
+      the same tool again at once, as a tool call, with exactly the same arguments. After
+      "no", do not call it again.
+      When you are done, say in a few lines what you changed.
+  orchestration:
+    pattern: react
+    max_iterations: 30
+    timeout_seconds: 900
+  tools:
+    - type: mcp
+      name: orrery
+      connection: orrery
+      path: /mcp
+      auth:
+        scheme: bearer
+      tools: [read_file, write_file, edit_file, list_files, grep, run_command]
+      confirm: []

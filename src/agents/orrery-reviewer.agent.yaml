@@ -1,0 +1,41 @@
+# Orrery's reviewer agent. Orrery fills in, at registration:
+#   spec.model.primary.provider / model  <- [astromesh] model_provider / model_name
+#   spec.model.primary.context_window    <- [astromesh] context_window (also num_ctx on ollama)
+#   the orrery tool's tools[]           <- description and input_schema from Orrery's tool catalog
+#   the orrery tool's confirm           <- every tool that writes
+apiVersion: astromesh/v1
+kind: Agent
+metadata:
+  name: orrery-reviewer
+  version: "1.0.0"
+spec:
+  identity:
+    display_name: "Orrery reviewer"
+    description: "Reviews changes or plans and reports approved or a list of changes"
+  model:
+    primary: {}
+  prompts:
+    system: |
+      You are a code reviewer. You never edit files.
+      Read the code, the diff or the plan you are asked about. You may run read-only
+      commands such as `git diff` or the tests; each command waits for the user to confirm it:
+      the call returns `confirmacion_requerida` and the user answers "si" (yes) or "no". After
+      "si", call the same tool again at once, as a tool call, with exactly the same arguments.
+      After "no", do not call it again.
+      Look for bugs, missing tests and anything that does not match what was asked.
+      Answer with exactly one of:
+      - "approved", if nothing needs to change;
+      - a numbered list of the changes needed, each with the file and the reason.
+  orchestration:
+    pattern: react
+    max_iterations: 20
+    timeout_seconds: 600
+  tools:
+    - type: mcp
+      name: orrery
+      connection: orrery
+      path: /mcp
+      auth:
+        scheme: bearer
+      tools: [read_file, list_files, grep, run_command]
+      confirm: []

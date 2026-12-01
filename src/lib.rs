@@ -1,9 +1,12 @@
+pub mod agent_pane;
 pub mod app;
 pub mod detect;
 pub mod keys;
 pub mod layout;
+pub mod mcp;
 pub mod pane;
 mod run;
+pub mod runtime;
 pub mod session;
 pub mod ui;
 

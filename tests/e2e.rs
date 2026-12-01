@@ -19,6 +19,7 @@ fn shell() -> PaneSpec {
         args: vec![],
         cwd: None,
         label: None,
+        agent: None,
     }
 }
 
